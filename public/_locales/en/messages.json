@@ -40,8 +40,14 @@
   "popupStatLearned": {
     "message": "Learned rules"
   },
-  "popupStatSkipped": {
-    "message": "Video ads skipped"
+  "popupStatAdsHandled": {
+    "message": "Ads handled"
+  },
+  "popupAdSpeedLabel": {
+    "message": "Speed up and mute YouTube ads"
+  },
+  "popupAdSpeedAria": {
+    "message": "Enable or disable speeding up and muting YouTube in-stream ads"
   },
   "popupHintDisabled": {
     "message": "Disabled here — filtering and learning are stopped."

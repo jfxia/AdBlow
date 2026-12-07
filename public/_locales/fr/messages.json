@@ -40,8 +40,14 @@
   "popupStatLearned": {
     "message": "Règles apprises"
   },
-  "popupStatSkipped": {
-    "message": "Annonces vidéo passées"
+  "popupStatAdsHandled": {
+    "message": "Annonces traitées"
+  },
+  "popupAdSpeedLabel": {
+    "message": "Accélérer et couper le son des annonces YouTube"
+  },
+  "popupAdSpeedAria": {
+    "message": "Activer ou désactiver l'accélération et la coupure du son des annonces YouTube"
   },
   "popupHintDisabled": {
     "message": "Site désactivé : le filtrage et l'apprentissage sont arrêtés."

@@ -1,14 +1,16 @@
 import {
-  AD_OVERLAY_SELECTOR,
+  AD_CHECK_INTERVAL_MS,
+  AD_CLICKS_PER_AD,
+  AD_COUNTDOWN_SELECTORS,
+  AD_FIRST_CHECK_MS,
   AD_SHOWING_SELECTOR,
-  AD_SKIP_FIRST_DELAY_MS,
-  AD_SKIP_INTERVAL_MS,
-  AD_SKIP_MAX_CLICKS,
-  AD_SKIP_MAX_WATCH_MS,
-  AD_SKIP_REPEAT_MS,
   AD_SKIP_SELECTORS,
+  AD_SPEED_PLAYBACK_RATE,
+  AD_SPEED_VOLUME,
+  AD_WATCHDOG_MS,
+  isClickBudgetSpent,
   isClickableSkipCandidate,
-  isClickLimitReached,
+  isVisibleSkipControl,
   shouldRunAdSkip,
   type SkipCandidateShape,
   type SkipRect,
@@ -16,22 +18,30 @@ import {
 } from '../engine/adSkip.ts';
 
 /**
- * In-player ad skip on YouTube `/watch`: find the page's own skip button and click it.
+ * YouTube `/watch` ad handling: speed the ad up and mute it, restore the player when it ends.
  *
- * The click is the **only** page mutation. `video.currentTime` is never written, `mute()` is
- * never called, nothing is hidden, and no request is intercepted: YouTube serves most
- * in-stream ads server-side (SSAI), in the same stream as the video, so touching the timeline
- * skips the real content with the ad and blocking the player request keeps the player from
- * starting. Those are product decisions, not oversights — see engine/adSkip.ts.
+ * Why not click-only: YouTube ignores synthetic (`isTrusted === false`) clicks, so 20 clicks on
+ * the skip button did nothing (user-verified). `playbackRate` / `volume` are plain properties and
+ * take effect on assignment, so they are the working mechanism; the click stays as a bounded
+ * auxiliary attempt (two per ad) in case that ever changes.
  *
- * Lifetime: no permanent poll. A document-wide observer watches for the ad state
- * (`#movie_player.ad-showing` / `.ytp-ad-player-overlay`); only while it is present does a
- * short-interval timer run, and the timer is cleared the moment the ad state goes away. As a
- * second line of defence a single watch period is capped (AD_SKIP_MAX_WATCH_MS), so a flag the
- * page forgets to remove still cannot keep a timer alive.
- * Everything is injectable (clock, timer, style/box readers) so the runner is testable under
- * jsdom without real waiting.
+ * Hard boundaries (product decisions, not limitations in the code):
+ *   - `video.currentTime` is never written, `mute()` is never called, nothing is hidden and no
+ *     request is intercepted: YouTube serves most in-stream ads server-side (SSAI) in the same
+ *     stream as the video, so a seek skips the real content too, hiding the player takes the
+ *     video with it, and blocking the player request keeps the player from starting.
+ *   - The override only runs while **two independent signals** agree (ad flag AND visible ad UI),
+ *     and the original playbackRate/volume are restored exactly as soon as the ad state ends.
+ *     That is what keeps the real video from being sped past or muted.
+ *   - Everything is injected (clock, timer, style/box readers, click, observer) so the runner is
+ *     testable under jsdom without real waiting.
  */
+
+/** The media properties the runner changes. Kept structural so tests can pass a plain object. */
+export type AdSkipMedia = {
+  playbackRate: number;
+  volume: number;
+};
 
 export type AdSkipDomContext = {
   /** Defaults to `getComputedStyle`; tests inject it (jsdom performs no layout). */
@@ -52,9 +62,13 @@ const defaultTimer: AdSkipTimer = {
 };
 
 export type AdSkipStats = {
-  /** Successful clicks (the caller also counts each one into the site stats). */
+  /** Ads this runner actually acted on (one per continuous ad state, never per click). */
+  handled: number;
+  /** Auxiliary synthetic clicks made (≤ AD_CLICKS_PER_AD per ad). */
   clicks: number;
-  /** A check is currently scheduled, i.e. an ad is on screen. */
+  /** The media override is currently applied. */
+  active: boolean;
+  /** A check is currently scheduled, i.e. the ad state is active. */
   watching: boolean;
   stopped: boolean;
   reason: string;
@@ -63,49 +77,35 @@ export type AdSkipStats = {
 export type AdSkipControllerOptions = {
   /** The document whose player is watched. Its `location` also drives the scope gate. */
   doc: Document;
-  /** Performs the click; separate so tests can record instead of clicking. */
+  /** Performs the auxiliary click; separate so tests can record instead of clicking. */
   click: (button: Element) => void;
-  /** Called after every successful click — the site-stats hook. */
-  onSkip?: (button: Element) => void;
+  /** Called once per ad the runner actually acted on — the site-stats hook. */
+  onHandled?: () => void;
   /**
-   * Extra gate (the per-site kill switch). `false` means idle: timers are cancelled, but the
-   * runner is not stopped for good, so re-enabling the site re-arms it.
+   * Extra gate (the global switch and the per-site kill switch). `false` means idle: the media is
+   * restored, timers are cancelled, but the runner is not stopped for good.
    */
   isEnabled?: () => boolean;
   timer?: AdSkipTimer;
   now?: () => number;
   intervalMs?: number;
   firstDelayMs?: number;
-  repeatMs?: number;
-  maxClicks?: number;
-  /** Hard cap on one continuous watch period (see AD_SKIP_MAX_WATCH_MS). */
-  maxWatchMs?: number;
+  watchdogMs?: number;
+  clicksPerAd?: number;
   dom?: AdSkipDomContext;
   log?: (message: string) => void;
 };
 
 export interface AdSkipController {
-  /** Initial look: starts watching only if an ad is already on screen. */
+  /** Initial look: starts watching only if the ad state is already active. */
   start(): void;
-  /** Feed a DOM mutation; cheap while idle, and cancels the timer when the ad is gone. */
+  /** Feed a DOM mutation; cheap while idle, and restores the media when the ad is gone. */
   notifyMutation(): void;
   /** One check (also used by tests). */
   tick(): void;
-  /** Stop permanently; safe to call repeatedly. */
+  /** Stop permanently; safe to call repeatedly. Restores the media. */
   stop(reason: string): void;
   stats(): AdSkipStats;
-}
-
-/** Is the player reporting an ad right now? */
-export function isAdPlaying(doc: Document): boolean {
-  try {
-    return (
-      doc.querySelector(AD_SHOWING_SELECTOR) !== null ||
-      doc.querySelector(AD_OVERLAY_SELECTOR) !== null
-    );
-  } catch {
-    return false;
-  }
 }
 
 const defaultStyleOf = (el: Element): SkipStyle | null => {
@@ -128,7 +128,7 @@ const defaultRectOf = (el: Element): SkipRect | null => {
   }
 };
 
-/** Read one element's shape for the pure decision (engine/adSkip.ts). */
+/** Read one element's shape for the pure visibility decision (engine/adSkip.ts). */
 export function skipCandidateShape(
   el: Element,
   ctx: AdSkipDomContext = {},
@@ -151,17 +151,36 @@ export function skipCandidateShape(
   return { disabled, style, rect };
 }
 
+const isVisible = (el: Element, ctx: AdSkipDomContext): boolean =>
+  isVisibleSkipControl(skipCandidateShape(el, ctx));
+
 /**
- * The button to click: the first candidate of the highest-priority selector that is visible
- * and enabled. Null when the ad is not skippable (or its button is not rendered yet).
+ * The visible skip control, disabled or not — the ad-state signal only needs to see it.
  */
-export function findSkipButton(doc: Document, ctx: AdSkipDomContext = {}): Element | null {
+export function findVisibleSkipButton(
+  doc: Document,
+  ctx: AdSkipDomContext = {},
+): Element | null {
   for (const selector of AD_SKIP_SELECTORS) {
     let matches: Element[];
     try {
       matches = Array.from(doc.querySelectorAll(selector));
     } catch {
       // A malformed selector must not take the whole pass down.
+      continue;
+    }
+    for (const el of matches) if (isVisible(el, ctx)) return el;
+  }
+  return null;
+}
+
+/** The button the auxiliary click may use: visible **and** enabled. */
+export function findSkipButton(doc: Document, ctx: AdSkipDomContext = {}): Element | null {
+  for (const selector of AD_SKIP_SELECTORS) {
+    let matches: Element[];
+    try {
+      matches = Array.from(doc.querySelectorAll(selector));
+    } catch {
       continue;
     }
     for (const el of matches) {
@@ -171,12 +190,63 @@ export function findSkipButton(doc: Document, ctx: AdSkipDomContext = {}): Eleme
   return null;
 }
 
+/** A visible ad countdown / "Ad" badge — the signal that does not depend on the skip button. */
+export function findVisibleAdCountdown(
+  doc: Document,
+  ctx: AdSkipDomContext = {},
+): Element | null {
+  for (const selector of AD_COUNTDOWN_SELECTORS) {
+    let matches: Element[];
+    try {
+      matches = Array.from(doc.querySelectorAll(selector));
+    } catch {
+      continue;
+    }
+    for (const el of matches) if (isVisible(el, ctx)) return el;
+  }
+  return null;
+}
+
+/**
+ * Both signals: the player says "an ad is on screen" **and** the ad UI proves it.
+ *
+ * Why two: `ad-showing` alone can survive a pause or a stale class, and acting on the content by
+ * mistake (16× playback, muted) is exactly what must not happen. Ad UI alone also appears in
+ * places that are not the watch player.
+ */
+export function isAdActive(doc: Document, ctx: AdSkipDomContext = {}): boolean {
+  try {
+    if (doc.querySelector(AD_SHOWING_SELECTOR) === null) return false;
+  } catch {
+    return false;
+  }
+  return findVisibleSkipButton(doc, ctx) !== null || findVisibleAdCountdown(doc, ctx) !== null;
+}
+
+/**
+ * The media element the player is driving.
+ *
+ * Scoped to the player on purpose: a page can hold other videos (previews, recommendations), and
+ * changing their playback rate would be a visible bug. Missing player → null, and the runner
+ * simply has no media to change.
+ */
+export function findPlayerMedia(doc: Document): AdSkipMedia | null {
+  try {
+    const el = doc.querySelector(
+      '#movie_player video, .html5-video-player video, video.html5-main-video',
+    );
+    return (el as unknown as AdSkipMedia) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Click the page's own control.
  *
- * `click()` keeps the page's own handler in charge (it is the very event a user produces);
- * the dispatch fallback covers non-HTMLElement nodes. Nothing else is touched — no
- * `currentTime`, no `mute()`, no style writes.
+ * Kept as an auxiliary attempt only: the page currently ignores synthetic clicks. `click()` keeps
+ * the page's own handler in charge; the dispatch fallback covers non-HTMLElement nodes. Nothing
+ * else is touched — no `currentTime`, no `mute()`, no style writes.
  */
 export function clickSkipButton(button: Element): void {
   const clickable = button as unknown as { click?: () => void };
@@ -190,9 +260,9 @@ export function clickSkipButton(button: Element): void {
 /**
  * Watch the mutations that start or end an ad.
  *
- * `attributes` + `attributeFilter: ['class']` is required: `#movie_player.ad-showing` is a
- * class change and raises no childList record, so a childList-only observer would start the
- * timer only when some unrelated node happened to be inserted.
+ * `attributes` + `attributeFilter: ['class']` is required: `#movie_player.ad-showing` is a class
+ * change and raises no childList record, so a childList-only observer would only notice an ad when
+ * some unrelated node happened to be inserted.
  *
  * Returns a disconnect function (and a no-op when no observer is available).
  */
@@ -225,37 +295,51 @@ export function attachAdSkipObserver(doc: Document, onMutation: () => void): () 
   return () => observer.disconnect();
 }
 
+/** Read a numeric media property, tolerating an environment without it. */
+function readMediaNumber(media: AdSkipMedia, key: keyof AdSkipMedia, fallback: number): number {
+  try {
+    const value = Number(media[key]);
+    return Number.isFinite(value) ? value : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 /**
  * One page, one runner.
  *
- * States: idle (no ad), watching (an ad is on screen, a check is scheduled), stopped (click
- * budget or watch cap reached). The scope gate is re-evaluated on every entry point, so a
- * single-page navigation away from `/watch` (or the per-site kill switch) idles the runner
- * without needing a new document.
+ * States: idle (no ad state), active (two signals agree, a check is scheduled and the media
+ * override applied), stopped (watchdog fired, or the caller stopped it). The scope gate and the
+ * switch are re-evaluated on every entry point, so a single-page navigation away from `/watch` or
+ * turning the switch off restores the player and idles the runner without a new document.
  */
 export function createAdSkipController(options: AdSkipControllerOptions): AdSkipController {
   const doc = options.doc;
   const timer = options.timer ?? defaultTimer;
   const now = options.now ?? (() => Date.now());
-  const intervalMs = Math.max(1, options.intervalMs ?? AD_SKIP_INTERVAL_MS);
-  const firstDelayMs = Math.max(0, options.firstDelayMs ?? AD_SKIP_FIRST_DELAY_MS);
-  const repeatMs = Math.max(0, options.repeatMs ?? AD_SKIP_REPEAT_MS);
-  const maxClicks = Math.max(1, options.maxClicks ?? AD_SKIP_MAX_CLICKS);
-  const maxWatchMs = Math.max(1, options.maxWatchMs ?? AD_SKIP_MAX_WATCH_MS);
+  const intervalMs = Math.max(1, options.intervalMs ?? AD_CHECK_INTERVAL_MS);
+  const firstDelayMs = Math.max(0, options.firstDelayMs ?? AD_FIRST_CHECK_MS);
+  const watchdogMs = Math.max(1, options.watchdogMs ?? AD_WATCHDOG_MS);
+  const clicksPerAd = Math.max(0, options.clicksPerAd ?? AD_CLICKS_PER_AD);
   const dom = options.dom ?? {};
   const log = options.log ?? (() => {});
 
+  let handled = 0;
   let clicks = 0;
   let watching = false;
   let stopped = false;
   let reason = 'running';
   let pending: unknown | null = null;
-  /** When the current continuous watch period began (see AD_SKIP_MAX_WATCH_MS). */
-  let watchStartedAt: number | null = null;
-  /** Last click time per element, so one button cannot be clicked twice in a row. */
-  const clickedAt = new Map<Element, number>();
+  /** When the current continuous ad state began (drives the watchdog). */
+  let sessionStartedAt: number | null = null;
+  /** Auxiliary clicks used on this ad. */
+  let clicksThisAd = 0;
+  /** One stat increment per ad, never per tick. */
+  let handledThisAd = false;
+  /** The applied override, with the values it replaced. */
+  let restore: { media: AdSkipMedia; playbackRate: number; volume: number } | null = null;
 
-  /** Host + path + kill switch. Never throws. */
+  /** Host + path + switch. Never throws. */
   const inScope = (): boolean => {
     let host = '';
     let pathname = '';
@@ -269,7 +353,7 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
     try {
       return options.isEnabled?.() ?? true;
     } catch {
-      // A failing gate must not turn into a click.
+      // A failing gate must not turn into a media change.
       return false;
     }
   };
@@ -280,19 +364,35 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
     pending = null;
   };
 
-  /** No ad (or out of scope): stop the timer but stay armed for a later ad. */
-  const idle = (): void => {
+  /** Put the player back exactly as it was. Idempotent and never throws. */
+  const restoreMedia = (): void => {
+    if (restore === null) return;
+    const { media, playbackRate, volume } = restore;
+    restore = null;
+    try {
+      media.playbackRate = playbackRate;
+      media.volume = volume;
+    } catch (error) {
+      log(`ad-skip: could not restore the player (${String(error)})`);
+    }
+  };
+
+  /** The ad state ended: restore, forget this ad's counters, stay armed for the next one. */
+  const endSession = (): void => {
     watching = false;
-    watchStartedAt = null;
+    sessionStartedAt = null;
+    clicksThisAd = 0;
+    handledThisAd = false;
     cancelPending();
+    restoreMedia();
   };
 
   const stop = (nextReason: string): void => {
     if (stopped) return;
     stopped = true;
     reason = nextReason;
-    idle();
-    log(`ad-skip stopped (${nextReason}); clicks=${clicks}`);
+    endSession();
+    log(`ad-skip stopped (${nextReason}); handled=${handled} clicks=${clicks}`);
   };
 
   /** Schedule one check; a queued check is never doubled. */
@@ -305,79 +405,99 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
     }, delayMs);
   };
 
-  /** Forget elements that left the document: a re-inserted node counts as a new button. */
-  const pruneClicked = (): void => {
-    for (const el of clickedAt.keys()) {
-      if (!el.isConnected) clickedAt.delete(el);
-    }
-  };
-
-  /** Click the current button unless this element was just clicked. */
-  const clickOnce = (): void => {
-    const button = findSkipButton(doc, dom);
-    if (!button) return;
-    const at = now();
-    const previous = clickedAt.get(button);
-    if (previous !== undefined && at - previous < repeatMs) {
-      log('ad-skip: skip button was just clicked; not clicking it again yet');
-      return;
+  /**
+   * Apply speed + mute, remembering the originals once per ad.
+   *
+   * Re-applied on every check on purpose: the player handles its own rate/volume and can write
+   * them back at any time; re-asserting is what keeps the override effective.
+   */
+  const applyMedia = (): boolean => {
+    const media = findPlayerMedia(doc);
+    if (!media) return false;
+    // The player element can be replaced mid-ad: restore the old element, then record the new one.
+    if (restore !== null && restore.media !== media) restoreMedia();
+    if (restore === null) {
+      restore = {
+        media,
+        playbackRate: readMediaNumber(media, 'playbackRate', 1),
+        volume: readMediaNumber(media, 'volume', 1),
+      };
+      log(
+        `ad-skip: overriding the ad (${AD_SPEED_PLAYBACK_RATE}x, volume ${AD_SPEED_VOLUME}; ` +
+          `original ${restore.playbackRate}x / ${restore.volume})`,
+      );
     }
     try {
-      options.click(button);
+      media.playbackRate = AD_SPEED_PLAYBACK_RATE;
+      media.volume = AD_SPEED_VOLUME;
+      return true;
     } catch (error) {
-      // Never let a page-side failure escape into the mutation callback.
-      log(`ad-skip click failed (${String(error)}); not retrying this tick`);
-      return;
-    }
-    clickedAt.set(button, at);
-    clicks += 1;
-    log(`ad-skip: clicked the page's skip button (${clicks}/${maxClicks})`);
-    try {
-      options.onSkip?.(button);
-    } catch {
-      // Stats are best-effort: a storage failure must not undo the click.
+      log(`ad-skip: could not change the player (${String(error)})`);
+      return false;
     }
   };
 
-  /** One check. With an ad on screen it also schedules the next one. */
+  /** One check. With the ad state active it also schedules the next one. */
   function tick(): void {
     cancelPending();
     watching = false;
     if (stopped) return;
-    // Out of scope or no ad: drop the timer. Not a permanent stop — a later mutation on a
-    // watch page (or a re-enabled site) may arm it again.
-    if (!inScope() || !isAdPlaying(doc)) {
-      idle();
+    // Out of scope, switched off or no ad: restore and idle. Not a permanent stop — a later
+    // mutation on a watch page (or re-enabling the switch) may arm it again.
+    if (!inScope() || !isAdActive(doc, dom)) {
+      endSession();
       return;
     }
 
-    // Safety valve: a flag the page forgot to remove must not keep a timer alive forever.
-    const startedAt = watchStartedAt ?? now();
-    watchStartedAt = startedAt;
-    if (now() - startedAt >= maxWatchMs) {
+    const startedAt = sessionStartedAt ?? now();
+    sessionStartedAt = startedAt;
+    if (now() - startedAt >= watchdogMs) {
       stop('watch-limit');
       return;
     }
 
-    pruneClicked();
-    clickOnce();
-    if (isClickLimitReached(clicks, maxClicks)) {
-      stop('click-limit');
-      return;
+    const applied = applyMedia();
+
+    // Auxiliary attempt, bounded per ad: the page ignores it today (isTrusted === false).
+    let clicked = false;
+    if (!isClickBudgetSpent(clicksThisAd, clicksPerAd)) {
+      const button = findSkipButton(doc, dom);
+      if (button) {
+        try {
+          options.click(button);
+          clicksThisAd += 1;
+          clicks += 1;
+          clicked = true;
+        } catch (error) {
+          log(`ad-skip: click failed (${String(error)})`);
+        }
+      }
     }
+
+    // One stat increment per ad, and only when something was actually done.
+    if (!handledThisAd && (applied || clicked)) {
+      handledThisAd = true;
+      handled += 1;
+      try {
+        options.onHandled?.();
+      } catch {
+        // Stats are best-effort: a storage failure must not undo the override.
+      }
+    }
+
     schedule(intervalMs);
   }
 
   function notifyMutation(): void {
     if (stopped) return;
-    // Ad finished (or the page left scope): clear the timer now instead of after the next
-    // interval. This is the ad-end path; the tick's own re-check is the fallback.
-    if (!inScope() || !isAdPlaying(doc)) {
-      idle();
+    // Ad finished (or out of scope): restore now instead of after the next interval. This is the
+    // ad-end path; the tick's own re-check is the fallback when no mutation arrives.
+    if (!inScope() || !isAdActive(doc, dom)) {
+      endSession();
       return;
     }
     if (pending !== null) return; // a check is already queued
-    if (watchStartedAt === null) watchStartedAt = now();
+    if (sessionStartedAt === null) sessionStartedAt = now();
     schedule(firstDelayMs);
   }
 
@@ -389,7 +509,104 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
     tick,
     stop,
     stats(): AdSkipStats {
-      return { clicks, watching, stopped, reason };
+      return { handled, clicks, active: restore !== null, watching, stopped, reason };
+    },
+  };
+}
+
+// ── Installer: arm/disarm as the switch changes ─────────────────────────────
+
+export type AdSkipObserver = (doc: Document, onMutation: () => void) => () => void;
+
+export type AdSkipInstallOptions = {
+  doc: Document;
+  /** Both gates in one answer: the global switch is on **and** the site is not disabled. */
+  isEnabled: () => boolean;
+  /** One call per ad the runner acted on (site stats). */
+  onHandled?: () => void;
+  click?: (button: Element) => void;
+  timer?: AdSkipTimer;
+  now?: () => number;
+  observe?: AdSkipObserver;
+  log?: (message: string) => void;
+};
+
+export type AdSkipHandle = {
+  /** Re-evaluate the switch: arm or disarm. Safe to call often; cheap when nothing changes. */
+  sync: () => void;
+  /** Permanent teardown; restores the media. */
+  stop: () => void;
+};
+
+/**
+ * Create the runner only when it is enabled.
+ *
+ * The switch is the reason this is separate from the controller: while it is off there must be no
+ * observer, no click and no property change at all. A page loaded with the switch off therefore
+ * pays nothing, and toggling the switch (or the per-site kill switch) is handled by `sync()`.
+ */
+export function installAdSkip(options: AdSkipInstallOptions): AdSkipHandle {
+  const observe = options.observe ?? attachAdSkipObserver;
+  let controller: AdSkipController | null = null;
+  let disconnect: (() => void) | null = null;
+  let stopped = false;
+
+  const enabled = (): boolean => {
+    if (stopped) return false;
+    try {
+      return options.isEnabled();
+    } catch {
+      return false;
+    }
+  };
+
+  const disarm = (reason: string): void => {
+    if (controller) {
+      controller.stop(reason);
+      controller = null;
+    }
+    if (disconnect) {
+      try {
+        disconnect();
+      } catch {
+        // A failing disconnect must not keep a reference (and a timer) alive.
+      }
+      disconnect = null;
+    }
+  };
+
+  const sync = (): void => {
+    if (stopped) return;
+    if (!enabled()) {
+      disarm('disabled');
+      return;
+    }
+    if (controller) return;
+    controller = createAdSkipController({
+      doc: options.doc,
+      click: options.click ?? clickSkipButton,
+      onHandled: options.onHandled,
+      isEnabled: enabled,
+      timer: options.timer,
+      now: options.now,
+      log: options.log,
+    });
+    try {
+      disconnect = observe(options.doc, () => controller?.notifyMutation());
+    } catch (error) {
+      options.log?.(`ad-skip: could not observe the page (${String(error)})`);
+    }
+    controller.start();
+    options.log?.('ad-skip: armed for ads');
+  };
+
+  sync();
+
+  return {
+    sync,
+    stop(): void {
+      stopped = true;
+      disarm('stopped');
     },
   };
 }

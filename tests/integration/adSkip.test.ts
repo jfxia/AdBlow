@@ -5,10 +5,15 @@ import {
   attachAdSkipObserver,
   clickSkipButton,
   createAdSkipController,
+  findPlayerMedia,
   findSkipButton,
-  isAdPlaying,
+  findVisibleAdCountdown,
+  findVisibleSkipButton,
+  installAdSkip,
+  isAdActive,
   type AdSkipControllerOptions,
   type AdSkipDomContext,
+  type AdSkipObserver,
   type AdSkipTimer,
 } from '../../src/content/adSkip.ts';
 import {
@@ -18,13 +23,20 @@ import {
   sweep,
   type JudgeOptions,
 } from '../../src/content/engine.ts';
-import { AD_SKIP_MAX_CLICKS, isPlayerUiProtected } from '../../src/engine/adSkip.ts';
+import {
+  AD_CLICKS_PER_AD,
+  AD_SPEED_PLAYBACK_RATE,
+  AD_SPEED_VOLUME,
+  AD_WATCHDOG_MS,
+  isPlayerUiProtected,
+} from '../../src/engine/adSkip.ts';
 
-// DOM + timer side of the watch-page ad skip, under jsdom with a fake clock: no test waits
-// for an ad. Styles and boxes are injected because jsdom performs no layout.
+// DOM + timer side of the watch-page ad handling, under jsdom with a fake clock: no test waits.
 //
-// The bound these tests encode (and the reason they assert it): the click is the only page
-// mutation -- no `currentTime`, no `mute()`, nothing hidden. See engine/adSkip.ts.
+// The mechanism is playbackRate/volume, not clicking: YouTube ignores synthetic (isTrusted ===
+// false) clicks, which is why the click is only a bounded auxiliary attempt. Styles and boxes are
+// injected because jsdom performs no layout; the player's currentTime/muted are read to prove the
+// override never spills over (no seek, no mute()).
 
 const WATCH = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
 
@@ -85,29 +97,56 @@ type PlayerDoc = {
   player: HTMLElement;
   video: HTMLVideoElement;
   addSkipButton: (classes?: string) => HTMLButtonElement;
+  addCountdown: (classes?: string) => HTMLElement;
+  /** jsdom has no layout: give only this element a real box (the real visibility check). */
+  giveBox: (el: Element) => void;
   startAd: () => void;
   endAd: () => void;
 };
 
-/** The parts of the watch page the feature touches: a player, a video, and the ad flag. */
+/** The parts of the watch page the feature touches: the player, its video and the ad flag. */
 function playerDoc(url = WATCH): PlayerDoc {
   const dom = new JSDOM(
-    '<!doctype html><html><body><div id="movie_player"><video></video></div></body></html>',
+    '<!doctype html><html><body><div id="movie_player" class="html5-video-player"><video></video></div></body></html>',
     { url },
   );
   const doc = dom.window.document;
   const player = doc.getElementById('movie_player') as HTMLElement;
   const video = doc.querySelector('video') as HTMLVideoElement;
+  const giveBox = (el: Element): void => {
+    (el as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+      ({
+        width: 120,
+        height: 36,
+        top: 0,
+        left: 0,
+        right: 120,
+        bottom: 36,
+        x: 0,
+        y: 0,
+        toJSON() {},
+      }) as DOMRect;
+  };
   return {
     doc,
     player,
     video,
-    addSkipButton(classes = 'ytp-ad-skip-button ytp-button') {
+    giveBox,
+    addSkipButton(classes = 'ytp-ad-skip-button-modern ytp-button') {
       const button = doc.createElement('button');
       button.className = classes;
       button.textContent = 'Skip ad';
+      giveBox(button);
       player.appendChild(button);
       return button;
+    },
+    addCountdown(classes = 'ytp-ad-duration-remaining') {
+      const badge = doc.createElement('div');
+      badge.className = classes;
+      badge.textContent = 'Ad · 0:15';
+      giveBox(badge);
+      player.appendChild(badge);
+      return badge;
     },
     startAd() {
       player.classList.add('ad-showing');
@@ -121,9 +160,11 @@ function playerDoc(url = WATCH): PlayerDoc {
 function harness(d: PlayerDoc, options: Partial<AdSkipControllerOptions> = {}) {
   const clock = fakeClock();
   const clicks: Element[] = [];
+  const handled: number[] = [];
   const controller = createAdSkipController({
     doc: d.doc,
     click: (button) => clicks.push(button),
+    onHandled: () => handled.push(clock.now()),
     timer: clock.timer,
     now: clock.now,
     dom: VISIBLE,
@@ -131,99 +172,216 @@ function harness(d: PlayerDoc, options: Partial<AdSkipControllerOptions> = {}) {
     firstDelayMs: 0,
     ...options,
   });
-  return { clock, clicks, controller };
+  return { clock, clicks, handled, controller };
 }
 
-describe('adSkip DOM：点击', () => {
-  it('跳过按钮出现 → 点击一次', () => {
+/** An ad with both signals (the only state the runner is allowed to act on). */
+function fullAd(d: PlayerDoc, kind: 'button' | 'countdown' | 'both' = 'both'): void {
+  if (kind !== 'countdown') d.addSkipButton();
+  if (kind !== 'button') d.addCountdown();
+  d.startAd();
+}
+
+describe('adSkip DOM：生效条件（两个信号同时成立）', () => {
+  it('ad-showing + 跳过按钮 → 加速到 16×、音量 0，并记录原值', () => {
+    const d = playerDoc();
+    d.video.playbackRate = 0.5;
+    d.video.volume = 0.3;
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+
+    assert.equal(d.video.playbackRate, AD_SPEED_PLAYBACK_RATE);
+    assert.equal(d.video.volume, AD_SPEED_VOLUME);
+    assert.equal(h.controller.stats().handled, 1);
+    assert.equal(h.controller.stats().active, true);
+  });
+
+  it('ad-showing + 广告倒计时（没有跳过按钮）→ 同样生效', () => {
+    const d = playerDoc();
+    fullAd(d, 'countdown');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+
+    assert.equal(d.video.playbackRate, 16);
+    assert.equal(d.video.volume, 0);
+    assert.equal(h.controller.stats().handled, 1);
+  });
+
+  it('只有 ad-showing、既没有按钮也没有倒计时 → 完全不动', () => {
+    const d = playerDoc();
+    d.video.playbackRate = 0.5;
+    d.video.volume = 0.3;
+    d.startAd();
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(5000);
+
+    assert.equal(d.video.playbackRate, 0.5);
+    assert.equal(d.video.volume, 0.3);
+    assert.equal(h.clicks.length, 0);
+    assert.equal(h.handled.length, 0);
+    assert.equal(h.clock.pending(), 0, '没有广告态时不应有定时器');
+  });
+
+  it('只有跳过按钮、没有 ad-showing → 完全不动', () => {
+    const d = playerDoc();
+    d.addSkipButton();
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(5000);
+
+    assert.equal(d.video.playbackRate, 1);
+    assert.equal(d.video.volume, 1);
+    assert.equal(h.clicks.length, 0);
+    assert.equal(h.handled.length, 0);
+  });
+
+  it('只改播放器里的 video：页面上其它 video 不受影响', () => {
+    const d = playerDoc();
+    const preview = d.doc.createElement('video');
+    d.doc.body.appendChild(preview);
+    preview.playbackRate = 0.75;
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+
+    assert.equal(d.video.playbackRate, 16);
+    assert.equal(preview.playbackRate, 0.75, '页面上的其它 video 被加速了');
+  });
+
+  it('isAdActive：两个信号缺一不可', () => {
+    const d = playerDoc();
+    assert.equal(isAdActive(d.doc, VISIBLE), false);
+    d.addSkipButton();
+    assert.equal(isAdActive(d.doc, VISIBLE), false, '只有按钮不算广告态');
+    d.startAd();
+    assert.equal(isAdActive(d.doc, VISIBLE), true);
+    d.endAd();
+    assert.equal(isAdActive(d.doc, VISIBLE), false, '只有 ad-showing 不算广告态');
+  });
+});
+
+describe('adSkip DOM：广告结束后精确还原', () => {
+  it('mutation 路径：非默认原值（0.5× / 0.3）被精确还原', () => {
+    const d = playerDoc();
+    d.video.playbackRate = 0.5;
+    d.video.volume = 0.3;
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    assert.equal(d.video.playbackRate, 16);
+
+    d.endAd();
+    h.controller.notifyMutation();
+
+    assert.equal(d.video.playbackRate, 0.5);
+    assert.equal(d.video.volume, 0.3);
+    assert.equal(h.controller.stats().active, false);
+    assert.equal(h.clock.pending(), 0, '广告结束后仍留着定时器');
+  });
+
+  it('没有 mutation 时，下一次复核也会还原', () => {
+    const d = playerDoc();
+    d.video.playbackRate = 0.5;
+    d.video.volume = 0.3;
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    d.endAd();
+    h.clock.advance(500);
+
+    assert.equal(d.video.playbackRate, 0.5);
+    assert.equal(d.video.volume, 0.3);
+    assert.equal(h.clock.pending(), 0);
+    assert.equal(h.controller.stats().watching, false);
+  });
+
+  it('页面把 playbackRate / volume 改回默认 → 下一次复核重新压回 16× / 0', () => {
+    const d = playerDoc();
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    d.video.playbackRate = 1;
+    d.video.volume = 1;
+    h.clock.advance(500);
+
+    assert.equal(d.video.playbackRate, 16);
+    assert.equal(d.video.volume, 0);
+  });
+
+  it('广告结束后不再改属性（我们把播放器还回去后就不再碰它）', () => {
+    const d = playerDoc();
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    d.endAd();
+    h.controller.notifyMutation();
+    d.video.playbackRate = 2;
+    d.video.volume = 0.6;
+    h.clock.advance(10_000);
+
+    assert.equal(d.video.playbackRate, 2);
+    assert.equal(d.video.volume, 0.6);
+  });
+
+  it('播放器换了 video 元素：旧元素精确还原，新元素接管', () => {
+    const d = playerDoc();
+    d.video.playbackRate = 0.5;
+    d.video.volume = 0.3;
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    const old = d.video;
+    const fresh = d.doc.createElement('video') as HTMLVideoElement;
+    old.replaceWith(fresh);
+
+    h.clock.advance(500);
+
+    assert.equal(old.playbackRate, 0.5, '旧播放器没有被还原');
+    assert.equal(old.volume, 0.3, '旧播放器的音量没有被还原');
+    assert.equal(fresh.playbackRate, 16);
+    assert.equal(fresh.volume, 0);
+  });
+});
+
+describe('adSkip DOM：点击（仅辅助，每条广告最多 2 次）', () => {
+  it('广告期间最多点 2 次，超出的复核不再点击', () => {
+    const d = playerDoc();
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    h.clock.advance(500);
+    h.clock.advance(500);
+    h.clock.advance(500);
+
+    assert.equal(h.clicks.length, AD_CLICKS_PER_AD);
+    assert.equal(h.controller.stats().clicks, 2);
+  });
+
+  it('点击是页面自己的 click 事件，且不写 currentTime、不 mute、不改样式', () => {
     const d = playerDoc();
     const button = d.addSkipButton();
-    d.startAd();
-    const h = harness(d);
-
-    h.controller.start();
-    h.clock.advance(0);
-
-    assert.deepEqual(h.clicks, [button]);
-    assert.equal(h.controller.stats().clicks, 1);
-    // Still watching: the next ad may follow in the same break.
-    assert.equal(h.controller.stats().watching, true);
-  });
-
-  it('按钮被移除后再次出现（下一条广告）→ 再点一次', () => {
-    const d = playerDoc();
-    const first = d.addSkipButton();
-    d.startAd();
-    const h = harness(d);
-
-    h.controller.start();
-    h.clock.advance(0);
-    assert.deepEqual(h.clicks, [first]);
-
-    first.remove();
-    const second = d.addSkipButton();
-    h.clock.advance(500);
-
-    assert.deepEqual(h.clicks, [first, second]);
-  });
-
-  it('同一个按钮在冷却期内不重复点击（防连点）', () => {
-    const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    const h = harness(d);
-
-    h.controller.start();
-    h.clock.advance(0);
-    h.clock.advance(500);
-    h.clock.advance(500);
-    assert.equal(h.clicks.length, 1, '冷却期内连点了');
-  });
-
-  it('同一按钮过了冷却期可以再点（YouTube 会在一条广告里复用该节点）', () => {
-    const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    const h = harness(d, { repeatMs: 1000 });
-
-    h.controller.start();
-    h.clock.advance(0);
-    h.clock.advance(1000); // exactly the cooldown
-    assert.equal(h.clicks.length, 2);
-  });
-
-  it('选择器优先级：精确类优先于宽松兜底', () => {
-    const d = playerDoc();
-    // Inserted first, but the loose fallback and a different exact class must lose.
-    const modern = d.addSkipButton('ytp-ad-skip-button-modern ytp-button');
-    const legacy = d.addSkipButton('ytp-ad-skip-button ytp-button');
-    d.startAd();
-    const h = harness(d);
-
-    h.controller.start();
-    h.clock.advance(0);
-
-    assert.deepEqual(h.clicks, [legacy]);
-    assert.notEqual(h.clicks[0], modern);
-  });
-
-  it('播放器用 .ytp-ad-player-overlay 表示广告时同样生效', () => {
-    const d = playerDoc();
-    d.addSkipButton();
-    const overlay = d.doc.createElement('div');
-    overlay.className = 'ytp-ad-player-overlay';
-    d.player.appendChild(overlay);
-    const h = harness(d);
-
-    h.controller.start();
-    h.clock.advance(0);
-
-    assert.equal(h.clicks.length, 1);
-  });
-
-  it('点击是页面自己的 click 事件，且不写 currentTime、不 mute、不改样式、不隐藏任何元素', () => {
-    const d = playerDoc();
-    const button = d.addSkipButton('ytp-ad-skip-button ytp-button');
     let pageClicks = 0;
     button.addEventListener('click', () => {
       pageClicks += 1;
@@ -237,276 +395,277 @@ describe('adSkip DOM：点击', () => {
 
     assert.equal(pageClicks, 1, '页面自己的点击处理没有被触发');
     assert.equal(d.video.currentTime, 12, '时间轴被改动了');
-    assert.equal(d.video.muted, false, '视频被静音了');
+    assert.equal(d.video.muted, false, '视频被 mute 了');
     assert.equal(button.getAttribute('style'), null, '按钮被我们改了样式');
     assert.equal(d.doc.querySelectorAll('[data-adblow-hidden]').length, 0, '有元素被隐藏了');
   });
+
+  it('没有 video 元素时：只点击，不改任何属性，仍计一条广告', () => {
+    const d = playerDoc();
+    d.video.remove();
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+
+    assert.equal(h.clicks.length, 1);
+    assert.equal(h.handled.length, 1);
+    assert.equal(findPlayerMedia(d.doc), null);
+  });
 });
 
-describe('adSkip DOM：不该点的情形', () => {
-  it('不可跳过广告（没有按钮）：一个元素都不动、不抛异常', () => {
-    const d = playerDoc();
-    d.startAd();
-    const h = harness(d);
-    const before = d.doc.body.innerHTML;
-
-    assert.doesNotThrow(() => {
-      h.controller.start();
-      h.clock.advance(5000);
+describe('adSkip DOM：开关（默认关闭）与安装', () => {
+  function installHarness(d: PlayerDoc) {
+    const clock = fakeClock();
+    const clicks: Element[] = [];
+    const handled: number[] = [];
+    let observed = 0;
+    let disconnected = 0;
+    let switchOn = false;
+    let siteDisabled = false;
+    const observe: AdSkipObserver = () => {
+      observed += 1;
+      return () => {
+        disconnected += 1;
+      };
+    };
+    const handle = installAdSkip({
+      doc: d.doc,
+      isEnabled: () => switchOn && !siteDisabled,
+      onHandled: () => handled.push(clock.now()),
+      click: (button) => clicks.push(button),
+      observe,
+      timer: clock.timer,
+      now: clock.now,
     });
+    return {
+      clock,
+      clicks,
+      handled,
+      handle,
+      stats: () => ({ observed, disconnected }),
+      setSwitch: (on: boolean) => {
+        switchOn = on;
+      },
+      setSiteDisabled: (on: boolean) => {
+        siteDisabled = on;
+      },
+    };
+  }
+
+  it('开关关闭：不创建观察器、不点击、不改任何属性', () => {
+    const d = playerDoc();
+    d.video.playbackRate = 0.5;
+    d.video.volume = 0.3;
+    fullAd(d, 'button');
+    const h = installHarness(d);
+
+    assert.deepEqual(h.stats(), { observed: 0, disconnected: 0 });
+    h.clock.advance(10_000);
+
+    assert.equal(d.video.playbackRate, 0.5);
+    assert.equal(d.video.volume, 0.3);
     assert.equal(h.clicks.length, 0);
-    assert.equal(d.doc.body.innerHTML, before, 'DOM 被改动了');
+    assert.equal(h.handled.length, 0);
   });
 
-  it('按钮 display:none → 不点', () => {
+  it('打开开关：创建观察器并立即生效；再关闭：还原并断开观察器', () => {
     const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    const h = harness(d, {
-      dom: { ...VISIBLE, styleOf: () => ({ display: 'none' }) },
-    });
+    d.video.playbackRate = 0.5;
+    d.video.volume = 0.3;
+    fullAd(d, 'button');
+    const h = installHarness(d);
 
-    h.controller.start();
-    h.clock.advance(2000);
-    assert.equal(h.clicks.length, 0);
+    h.setSwitch(true);
+    h.handle.sync();
+    assert.deepEqual(h.stats(), { observed: 1, disconnected: 0 });
+
+    h.clock.advance(0);
+    assert.equal(d.video.playbackRate, 16);
+    assert.equal(d.video.volume, 0);
+    assert.equal(h.handled.length, 1);
+
+    h.setSwitch(false);
+    h.handle.sync();
+    assert.deepEqual(h.stats(), { observed: 1, disconnected: 1 });
+    assert.equal(d.video.playbackRate, 0.5);
+    assert.equal(d.video.volume, 0.3);
+
+    const clicksAtDisable = h.clicks.length;
+    h.clock.advance(10_000);
+    assert.equal(d.video.playbackRate, 0.5);
+    assert.equal(h.clicks.length, clicksAtDisable, '关闭后不应再点击');
   });
 
-  it('按钮零尺寸 → 不点', () => {
+  it('站点被关闭时与开关关闭相同：不启动、已启动则还原', () => {
     const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    const h = harness(d, {
-      dom: { ...VISIBLE, rectOf: () => ({ width: 0, height: 36 }) },
-    });
+    d.video.playbackRate = 0.5;
+    d.video.volume = 0.3;
+    fullAd(d, 'button');
+    const h = installHarness(d);
 
-    h.controller.start();
-    h.clock.advance(2000);
-    assert.equal(h.clicks.length, 0);
+    h.setSwitch(true);
+    h.setSiteDisabled(true);
+    h.handle.sync();
+    h.clock.advance(0);
+    assert.deepEqual(h.stats(), { observed: 0, disconnected: 0 });
+    assert.equal(d.video.playbackRate, 0.5);
+
+    h.setSiteDisabled(false);
+    h.handle.sync();
+    h.clock.advance(0);
+    assert.equal(d.video.playbackRate, 16);
   });
+});
 
-  it('按钮 disabled → 不点', () => {
+describe('adSkip DOM：看门狗与计数', () => {
+  it('连续广告态满 5 分钟 → 强制还原并停掉', () => {
     const d = playerDoc();
-    const button = d.addSkipButton();
-    button.disabled = true;
-    d.startAd();
+    d.video.playbackRate = 0.5;
+    d.video.volume = 0.3;
+    fullAd(d, 'button');
     const h = harness(d);
 
     h.controller.start();
-    h.clock.advance(2000);
-    assert.equal(h.clicks.length, 0);
+    h.clock.advance(0);
+    assert.equal(d.video.playbackRate, 16);
+
+    h.clock.advance(AD_WATCHDOG_MS);
+
+    const stats = h.controller.stats();
+    assert.equal(stats.stopped, true);
+    assert.equal(stats.reason, 'watch-limit');
+    assert.equal(d.video.playbackRate, 0.5, '看门狗没有还原播放速度');
+    assert.equal(d.video.volume, 0.3, '看门狗没有还原音量');
+    assert.equal(h.clock.pending(), 0);
+    assert.equal(stats.handled, 1);
+
+    // Still stopped: no more overrides or clicks.
+    d.startAd();
+    h.clock.advance(10_000);
+    assert.equal(d.video.playbackRate, 0.5);
+    assert.equal(h.clicks.length, 2, '看门狗之后不应再点击');
   });
 
-  it('广告状态不在（按钮即使可见）→ 不点，也不启动定时器', () => {
+  it('一条广告只计一次数（多次复核、两次点击都只算一条）', () => {
     const d = playerDoc();
-    d.addSkipButton();
+    fullAd(d, 'button');
     const h = harness(d);
 
     h.controller.start();
-    assert.equal(h.clock.pending(), 0, '没有广告时不应有定时器');
     h.clock.advance(5000);
-    assert.equal(h.clicks.length, 0);
-    assert.equal(h.controller.stats().watching, false);
+
+    assert.equal(h.controller.stats().clicks, 2);
+    assert.equal(h.handled.length, 1, '一条广告被计了多次');
+    assert.equal(h.controller.stats().handled, 1);
   });
 
-  it('/shorts 路径 → 完全不启动（即使广告状态为真、按钮可见）', () => {
+  it('下一条广告再计一次', () => {
+    const d = playerDoc();
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    assert.equal(h.handled.length, 1);
+
+    d.endAd();
+    h.controller.notifyMutation();
+    d.startAd();
+    h.controller.notifyMutation();
+    h.clock.advance(0);
+
+    assert.equal(h.handled.length, 2);
+    assert.equal(h.controller.stats().clicks, 2, '每条广告各有自己的点击预算');
+  });
+});
+
+describe('adSkip DOM：作用域', () => {
+  it('/shorts 完全不启动（即使两个信号都在）', () => {
     const d = playerDoc('https://www.youtube.com/shorts/abc123');
-    d.addSkipButton();
-    d.startAd();
-    assert.equal(isAdPlaying(d.doc), true, '前提：广告状态确实为真');
+    d.video.playbackRate = 0.5;
+    fullAd(d, 'button');
     const h = harness(d);
 
     h.controller.start();
-    h.clock.advance(5000);
+    h.clock.advance(10_000);
 
+    assert.equal(d.video.playbackRate, 0.5);
     assert.equal(h.clicks.length, 0);
-    assert.equal(h.clock.pending(), 0, '不应留下定时器');
-    assert.equal(h.controller.stats().watching, false);
+    assert.equal(h.handled.length, 0);
+    assert.equal(h.clock.pending(), 0);
     assert.equal(h.controller.stats().stopped, false, '只是不启动，不是永久停止');
   });
 
-  it('首页路径 → 完全不启动', () => {
+  it('首页完全不启动', () => {
     const d = playerDoc('https://www.youtube.com/');
-    d.addSkipButton();
-    d.startAd();
+    fullAd(d, 'button');
     const h = harness(d);
 
     h.controller.start();
-    h.clock.advance(5000);
+    h.clock.advance(10_000);
 
+    assert.equal(d.video.playbackRate, 1);
     assert.equal(h.clicks.length, 0);
     assert.equal(h.clock.pending(), 0);
   });
 
-  it('站点被关闭（isEnabled=false）→ 不启动；重新开启后可以启动', () => {
-    const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    let enabled = false;
-    const h = harness(d, { isEnabled: () => enabled });
-
-    h.controller.start();
-    h.clock.advance(5000);
-    assert.equal(h.clicks.length, 0);
-    assert.equal(h.clock.pending(), 0, '站点关闭时应保持空闲');
-
-    enabled = true;
-    h.controller.notifyMutation();
-    h.clock.advance(0);
-    assert.equal(h.clicks.length, 1);
-  });
-
-  it('页面打开期间站点被关闭 → 不再点击', () => {
-    const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    let enabled = true;
-    const h = harness(d, { isEnabled: () => enabled, repeatMs: 0 });
-
-    h.controller.start();
-    h.clock.advance(0);
-    assert.equal(h.clicks.length, 1);
-
-    enabled = false;
-    h.controller.notifyMutation();
-    assert.equal(h.clock.pending(), 0, '关闭后应立刻撤掉排队的检查');
-    h.clock.advance(5000);
-    assert.equal(h.clicks.length, 1);
-  });
-});
-
-describe('adSkip DOM：定时器与点击上限', () => {
-  it('广告结束后定时器被清掉（mutation 路径，用假时钟验证）', () => {
-    const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    const h = harness(d);
-
-    h.controller.start();
-    h.clock.advance(0);
-    assert.equal(h.clicks.length, 1);
-
-    d.endAd();
-    h.controller.notifyMutation();
-
-    assert.equal(h.clock.pending(), 0, '广告结束后仍留着定时器');
-    assert.equal(h.controller.stats().watching, false);
-    h.clock.advance(5000);
-    assert.equal(h.clicks.length, 1);
-    assert.equal(h.clock.pending(), 0);
-  });
-
-  it('广告结束后即使没有 mutation，下一次检查也会自行停掉（不轮询）', () => {
-    const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    const h = harness(d);
-
-    h.controller.start();
-    h.clock.advance(0);
-    d.endAd();
-
-    h.clock.advance(500); // the scheduled check runs, sees no ad, does not reschedule
-    assert.equal(h.clock.pending(), 0);
-    assert.equal(h.controller.stats().watching, false);
-    h.clock.advance(10_000);
-    assert.equal(h.clock.pending(), 0);
-  });
-
-  it('达到点击上限 → 停止并记录，不再点击', () => {
-    const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    const h = harness(d, { maxClicks: 3, repeatMs: 0 });
-
-    h.controller.start();
-    h.clock.advance(0);
-    h.clock.advance(500);
-    h.clock.advance(500);
-
-    assert.equal(h.clicks.length, 3);
-    const stats = h.controller.stats();
-    assert.equal(stats.stopped, true);
-    assert.equal(stats.reason, 'click-limit');
-    assert.equal(h.clock.pending(), 0, '停止后仍有定时器');
-
-    // A page that keeps inserting buttons must not be clicked after the cap.
-    d.addSkipButton();
-    h.controller.notifyMutation();
-    h.clock.advance(10_000);
-    assert.equal(h.clicks.length, 3);
-  });
-
-  it('默认上限是 20 次/页（与常量一致）', () => {
-    const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    const h = harness(d, { repeatMs: 0 });
-
-    h.controller.start();
-    h.clock.advance(0);
-    for (let i = 0; i < AD_SKIP_MAX_CLICKS + 10; i += 1) h.clock.advance(500);
-
-    assert.equal(h.clicks.length, AD_SKIP_MAX_CLICKS);
-    assert.equal(h.controller.stats().reason, 'click-limit');
-  });
-
-  it('广告状态卡死（标志一直不撤）时看门狗停掉定时器，不做永久轮询', () => {
-    const d = playerDoc();
-    d.addSkipButton();
-    d.startAd();
-    const h = harness(d, { maxWatchMs: 1000 });
-
-    h.controller.start();
-    h.clock.advance(0);
-    assert.equal(h.clicks.length, 1);
-
-    h.clock.advance(1000); // reaches the watch cap
-    assert.equal(h.controller.stats().stopped, true);
-    assert.equal(h.controller.stats().reason, 'watch-limit');
-    assert.equal(h.clock.pending(), 0);
-
-    h.clock.advance(10_000);
-    assert.equal(h.clicks.length, 1);
-  });
-
-  it('广告开始时 MutationObserver 自动接上（class 变化即可，不必等节点插入）', async () => {
+  it('广告开始时 MutationObserver 自动接入（class 变化即可，不必等节点插入）', async () => {
     const d = playerDoc();
     d.addSkipButton();
     const h = harness(d);
     const disconnect = attachAdSkipObserver(d.doc, () => h.controller.notifyMutation());
     h.controller.start();
-    assert.equal(h.clicks.length, 0);
+    assert.equal(d.video.playbackRate, 1);
 
     d.startAd(); // only an attribute change: `#movie_player.ad-showing`
     await new Promise((resolve) => setTimeout(resolve, 10));
     h.clock.advance(0);
 
-    assert.equal(h.clicks.length, 1);
+    assert.equal(d.video.playbackRate, 16);
     disconnect();
   });
 });
 
-describe('adSkip DOM：按钮查找', () => {
-  it('findSkipButton 返回优先级最高且可用的那个', () => {
+describe('adSkip DOM：DOM 查找', () => {
+  it('findVisibleSkipButton 认得禁用但可见的按钮（广告信号）；findSkipButton 只认可点的', () => {
     const d = playerDoc();
-    const fallback = d.addSkipButton('some-skip-button ytp-button');
-    const modern = d.addSkipButton('ytp-ad-skip-button-modern ytp-button');
+    const button = d.addSkipButton();
+    button.disabled = true;
 
-    // The loose fallback is found only when no exact class matches.
-    assert.equal(findSkipButton(d.doc, VISIBLE), modern);
-    modern.remove();
-    assert.equal(findSkipButton(d.doc, VISIBLE), fallback);
+    assert.equal(findVisibleSkipButton(d.doc, VISIBLE), button);
+    assert.equal(findSkipButton(d.doc, VISIBLE), null);
+
+    button.disabled = false;
+    assert.equal(findSkipButton(d.doc, VISIBLE), button);
   });
 
-  it('没有候选时返回 null', () => {
+  it('findVisibleAdCountdown 认出倒计时；不可见的倒计时不算', () => {
     const d = playerDoc();
-    assert.equal(findSkipButton(d.doc, VISIBLE), null);
+    const badge = d.addCountdown();
+    assert.equal(findVisibleAdCountdown(d.doc, VISIBLE), badge);
+    assert.equal(
+      findVisibleAdCountdown(d.doc, { ...VISIBLE, styleOf: () => ({ display: 'none' }) }),
+      null,
+    );
+  });
+
+  it('findPlayerMedia 只认播放器里的 video，不碰页面上的其它 video', () => {
+    const d = playerDoc();
+    const preview = d.doc.createElement('video');
+    d.doc.body.appendChild(preview);
+
+    assert.equal(findPlayerMedia(d.doc), d.video);
+    d.video.remove();
+    assert.equal(findPlayerMedia(d.doc), null);
+    assert.equal(preview.isConnected, true);
   });
 });
 
 // The realistic watch-page structure (2026 YouTube): the skip control is deep inside the player,
 // and every ancestor is ad-named. Without the protection measured below, the filter hides the
-// player and all of it — the button would be invisible and the auto-skip could never fire.
+// player and all of it — the ad UI the runner needs as a signal included.
 const REALISTIC_PLAYER = `<!doctype html><html><body>
   <div class="ad-slot">outside</div>
   <div id="movie_player" class="html5-video-player ad-showing">
@@ -549,7 +708,7 @@ function realisticDoc(url: string): Document {
   return new JSDOM(REALISTIC_PLAYER, { url }).window.document;
 }
 
-describe('adSkip DOM：播放器 UI 不被我们隐藏（否则没有可点的按钮）', () => {
+describe('adSkip DOM：播放器 UI 不被我们隐藏（否则没有广告信号）', () => {
   it('watch 页：播放器及其内部（含跳过按钮）一律不隐藏，播放器外的广告位照旧隐藏', () => {
     const doc = realisticDoc(WATCH);
     const options = judgeOptions(doc);

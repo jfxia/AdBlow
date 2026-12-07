@@ -40,8 +40,14 @@
   "popupStatLearned": {
     "message": "已学习规则"
   },
-  "popupStatSkipped": {
-    "message": "跳过视频广告"
+  "popupStatAdsHandled": {
+    "message": "处理的广告"
+  },
+  "popupAdSpeedLabel": {
+    "message": "加速并静音 YouTube 广告"
+  },
+  "popupAdSpeedAria": {
+    "message": "开启或关闭 YouTube 贴片广告的加速与静音"
   },
   "popupHintDisabled": {
     "message": "本站已关闭，过滤与学习都已停止。"

@@ -30,13 +30,15 @@ import {
   type Hit,
   type JudgeOptions,
 } from './engine.ts';
-import { attachAdSkipObserver, clickSkipButton, createAdSkipController } from './adSkip.ts';
+import { installAdSkip as installAdSkipRunner } from './adSkip.ts';
 import { allEntries, recordHit } from './learn.ts';
 import { applyListCosmetic } from './listCosmetic.ts';
 import { recordDomains } from './domainLearn.ts';
 import {
+  AD_SPEED_SWITCH_KEY,
   POPUP_ALLOW_PREFIX,
   disabledKey,
+  isAdSpeedEnabled,
   isPopupAllowed,
   isSiteDisabled,
   isWallFixEnabled,
@@ -487,26 +489,38 @@ function installCookieConsent(): void {
   controller.start();
 }
 
-// ── In-player ad skip (YouTube watch pages) ─────────────────────────────────
+// ── In-player ad handling (YouTube watch pages) ─────────────────────────────
 //
-// Clicks the page's own "skip ad" button; nothing else. `video.currentTime` is never written,
-// `mute()` is never called, and neither the player nor the ad containers are hidden: YouTube
-// serves most in-stream ads server-side (SSAI), in the same stream as the video, so seeking
-// past an ad skips the real content too, and blocking the player request keeps the player from
-// starting at all. The runner stops itself the moment the ad state disappears (see
-// content/adSkip.ts), so this is not a permanent poll.
+// Speeds the ad up and mutes it, then restores the player when the ad ends; a click on the page's
+// own skip button is kept as an auxiliary attempt only. Clicking is **not** the mechanism: YouTube
+// ignores synthetic (`isTrusted === false`) clicks — measured by the user, 20 clicks did nothing —
+// while `playbackRate` / `volume` are ordinary properties that take effect on assignment.
+//
+// `video.currentTime` is never written, `mute()` is never called, and neither the player nor the
+// ad containers are hidden: YouTube serves most in-stream ads server-side (SSAI), in the same
+// stream as the video, so seeking past an ad skips the real content too, and blocking the player
+// request keeps the player from starting at all. The runner restores and idles the moment the ad
+// state disappears (see content/adSkip.ts), so this is not a permanent poll.
+//
+// The whole feature is behind a global switch, **default off** (settings.ts, AD_SPEED_SWITCH_KEY).
+// While it is off no observer, click or property write happens at all.
 //
 // Why a content-script module and not a `##+js(...)` scriptlet:
-//   1. both the per-site kill switch and the stats live in chrome.storage, which only the
-//      ISOLATED world can read — a MAIN-world scriptlet would need a DOM bridge for each;
+//   1. both the switch/kill switch and the stats live in chrome.storage, which only the ISOLATED
+//      world can read — a MAIN-world scriptlet would need a DOM bridge for each;
 //   2. the scriptlet path is fed by the generated table from third-party filter lists
 //      (`filters/` is not in the repository), while this is our own product rule: a fresh
-//      checkout without `pnpm filters` must still skip ads;
+//      checkout without `pnpm filters` must still handle ads;
 //   3. scriptlet rules are domain-scoped, and `/watch` is a *path* scope that table cannot
 //      express. The site special case is therefore explicit, and only this one host+path.
 
-/** Install the ad-skip runner for this document (top frame, YouTube hosts only). */
-function installAdSkip(onSkip: () => void): void {
+/**
+ * Wire the ad handler for this document (top frame, YouTube hosts only).
+ *
+ * The switch is read before this runs and re-read on every storage change, so turning it off
+ * restores the player immediately and turning it on arms the runner without a page reload.
+ */
+function installAdSkip(options: { switchOn: boolean; onHandled: () => void }): void {
   try {
     if (window.top !== window) return; // the player lives in the top document
   } catch {
@@ -519,34 +533,35 @@ function installAdSkip(onSkip: () => void): void {
   if (!isAdSkipHost(host)) return;
 
   let siteDisabled = false;
-  const controller = createAdSkipController({
+  let switchOn = options.switchOn;
+  const handle = installAdSkipRunner({
     doc: document,
-    click: clickSkipButton,
-    onSkip,
-    isEnabled: () => !siteDisabled,
+    isEnabled: () => switchOn && !siteDisabled,
+    onHandled: options.onHandled,
     log: (message) => console.debug(`[adblow] ${message}`),
   });
 
-  // The kill switch is read in boot(); this keeps an already-open page honest when the user
-  // turns the site off in the popup, using storage as the channel (as the wall fix does).
+  // The kill switch was read in boot(); this keeps an already-open page honest when the user
+  // turns the site off (or toggles the global switch) in the popup, using storage as the channel.
   try {
     chrome.storage?.onChanged?.addListener((changes, area) => {
       if (area !== 'local' || !changes) return;
+      let changed = false;
+      if (AD_SPEED_SWITCH_KEY in changes) {
+        switchOn = changes[AD_SPEED_SWITCH_KEY]?.newValue === true;
+        changed = true;
+      }
       const key = disabledKey(host);
-      if (!(key in changes)) return;
-      siteDisabled = changes[key]?.newValue === true;
-      // Cancel a queued check immediately when the site was just disabled.
-      controller.notifyMutation();
+      if (key in changes) {
+        siteDisabled = changes[key]?.newValue === true;
+        changed = true;
+      }
+      // Re-evaluate immediately: switching off must restore the player at once.
+      if (changed) handle.sync();
     });
   } catch (error) {
-    console.debug('[adblow] 广告跳过：监听站点开关失败', error);
+    console.debug('[adblow] 广告处理：监听开关失败', error);
   }
-
-  // `class` is the only attribute we care about (`#movie_player.ad-showing`), and it must be
-  // observed: the ad flag arrives as a class change, not as an inserted node.
-  attachAdSkipObserver(document, () => controller.notifyMutation());
-  // A page can load straight into an ad: the flag is already set when this runs.
-  controller.start();
 }
 
 async function boot(): Promise<void> {
@@ -726,26 +741,30 @@ async function boot(): Promise<void> {
 
   let rule = 0;
   let heuristic = 0;
-  /** In-player ad skips on this page (watch pages): shown in the popup as its own row. */
-  let skipClicks = 0;
+  /** Ads handled by the speed-skip runner on this page (one per ad, never per click). */
+  let adsHandled = 0;
 
   /**
    * The single stats writer.
    *
-   * Every upkeep round and every ad skip goes through it: writing `{ rule, heuristic }` alone
-   * would reset the skip counter an earlier write had raised.
+   * Every upkeep round and every handled ad goes through it: writing `{ rule, heuristic }` alone
+   * would reset the handled counter an earlier write had raised.
    */
   const writeSiteStats = (): void => {
-    void writeStats(store, host, { rule, heuristic, skips: skipClicks });
+    void writeStats(store, host, { rule, heuristic, adsHandled });
   };
 
-  // Watch pages only: click the page's own skip button while an ad is on screen. Installed
-  // after the kill switch above, so a site the user turned off never even attaches an
-  // observer. The counter is written immediately, so the popup shows the click at once
-  // instead of waiting for the next upkeep round.
-  installAdSkip(() => {
-    skipClicks += 1;
-    writeSiteStats();
+  // Watch pages only, and only while the global switch is on (default off): speed the ad up and
+  // mute it, restore the player when the ad ends. Installed after the kill switch above, so a
+  // site the user turned off never even attaches an observer. The counter is written immediately,
+  // so the popup shows the handled ad at once instead of waiting for the next upkeep round.
+  const adSpeedSwitchOn = await isAdSpeedEnabled(store);
+  installAdSkip({
+    switchOn: adSpeedSwitchOn,
+    onHandled: () => {
+      adsHandled += 1;
+      writeSiteStats();
+    },
   });
 
   /** Geometry snapshots, used to spot ads that expand purely through CSS. */
@@ -980,7 +999,7 @@ async function boot(): Promise<void> {
         `假关闭=${fakeClose} 链接农场=${farms} ` +
         `复核=${audit.checked}/重新隐藏=${audit.refought} 媒体恢复=${media} ` +
         `反过滤墙=检测${wallDetected ? '有' : '无'}/隐藏提示${wallHidden}/恢复正文${wallRestored} ` +
-        `跳过广告=${skipClicks} ` +
+        `处理广告=${adsHandled} ` +
         `预算=文字${bs.text}/${bs.totalText} 链接${bs.links}/${bs.totalLinks} 兜底拒绝=${bs.suppressed}` +
         (audit.stubborn.length ? ` 顽固=[${audit.stubborn.slice(0, 3).join(' ')}]` : ''),
     );

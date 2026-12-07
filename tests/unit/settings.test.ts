@@ -1,7 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AD_SPEED_SWITCH_KEY,
   disabledKey,
+  isAdSpeedEnabled,
   isPopupAllowed,
   isSiteDisabled,
   isWallFixEnabled,
@@ -9,6 +11,7 @@ import {
   popupAllowKey,
   readStats,
   readWallDetected,
+  setAdSpeedEnabled,
   setPopupAllowed,
   setSiteDisabled,
   setWallFixEnabled,
@@ -140,27 +143,51 @@ describe('反过滤墙：检测记录（供弹窗提示）', () => {
   });
 });
 
+describe('YouTube 广告加速开关（全局，默认关闭）', () => {
+  it('默认关闭，键名固定为 adspeed（不用按站点）', async () => {
+    const store = memoryStore();
+    assert.equal(await isAdSpeedEnabled(store), false);
+    assert.equal(AD_SPEED_SWITCH_KEY, 'adspeed');
+  });
+
+  it('打开后读回为开启；关闭时删键而不是写 false', async () => {
+    const store = memoryStore();
+    await setAdSpeedEnabled(store, true);
+    assert.equal(await isAdSpeedEnabled(store), true);
+    assert.equal(await store.get(AD_SPEED_SWITCH_KEY), true);
+
+    await setAdSpeedEnabled(store, false);
+    assert.equal(await isAdSpeedEnabled(store), false);
+    assert.equal(await store.get(AD_SPEED_SWITCH_KEY), undefined);
+  });
+
+  it('存储里不是 true 的值不算开启', async () => {
+    const store = memoryStore({ [AD_SPEED_SWITCH_KEY]: 'yes' });
+    assert.equal(await isAdSpeedEnabled(store), false);
+  });
+});
+
 describe('运行统计', () => {
   it('写入后可读回，并自动带上时间戳', async () => {
     const store = memoryStore();
-    await writeStats(store, 'a.cc', { rule: 10, heuristic: 2, skips: 0 });
+    await writeStats(store, 'a.cc', { rule: 10, heuristic: 2, adsHandled: 0 });
 
     const stats = await readStats(store, 'a.cc');
     assert.equal(stats?.rule, 10);
     assert.equal(stats?.heuristic, 2);
-    assert.equal(stats?.skips, 0);
+    assert.equal(stats?.adsHandled, 0);
     assert.ok(typeof stats?.at === 'number' && stats.at > 0);
   });
 
-  it('跳过广告单独计数，与隐藏计数互不影响', async () => {
+  it('处理的广告数单独计数，与隐藏计数互不影响', async () => {
     const store = memoryStore();
-    // The watch-page skip counter rides in the same record, so the popup reads it for free.
-    await writeStats(store, 'a.cc', { rule: 3, heuristic: 1, skips: 2 });
+    // The watch-page ad counter rides in the same record, so the popup reads it for free.
+    await writeStats(store, 'a.cc', { rule: 3, heuristic: 1, adsHandled: 2 });
 
     const stats = await readStats(store, 'a.cc');
     assert.equal(stats?.rule, 3);
     assert.equal(stats?.heuristic, 1);
-    assert.equal(stats?.skips, 2);
+    assert.equal(stats?.adsHandled, 2);
   });
 
   it('没有记录时返回 undefined', async () => {
@@ -170,7 +197,7 @@ describe('运行统计', () => {
 
   it('站点之间互不影响', async () => {
     const store = memoryStore();
-    await writeStats(store, 'a.cc', { rule: 1, heuristic: 0, skips: 0 });
+    await writeStats(store, 'a.cc', { rule: 1, heuristic: 0, adsHandled: 0 });
     assert.equal(await readStats(store, 'b.cc'), undefined);
     assert.ok(statsKey('a.cc') !== statsKey('b.cc'));
   });

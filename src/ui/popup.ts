@@ -1,10 +1,12 @@
 import { allEntries, clearSite } from '../content/learn.ts';
 import {
+  isAdSpeedEnabled,
   isPopupAllowed,
   isSiteDisabled,
   isWallFixEnabled,
   readStats,
   readWallDetected,
+  setAdSpeedEnabled,
   setPopupAllowed,
   setSiteDisabled,
   setWallFixEnabled,
@@ -58,6 +60,7 @@ function showNotice(text: string, hostLabel = false): void {
   el('wall-card').hidden = true;
   el('pick-element').hidden = true;
   el('popup-allow-row').hidden = true;
+  el('ad-speed-row').hidden = true;
   if (hostLabel) el('host').textContent = t('popupNotApplicable');
 }
 
@@ -101,9 +104,10 @@ async function render(): Promise<void> {
 
   el('host').textContent = host;
 
-  const [disabled, popupAllowed] = await Promise.all([
+  const [disabled, popupAllowed, adSpeed] = await Promise.all([
     isSiteDisabled(store, host),
     isPopupAllowed(store, host),
+    isAdSpeedEnabled(store),
   ]);
   const enabledBox = el<HTMLInputElement>('enabled');
   enabledBox.checked = !disabled;
@@ -113,6 +117,11 @@ async function render(): Promise<void> {
   // kill switch, so turning filtering off does not re-open popups.
   el<HTMLInputElement>('popup-allow').checked = popupAllowed;
   el('popup-allow-row').hidden = false;
+
+  // Global switch (one key for all sites), default off. The runner itself also yields to the
+  // per-site kill switch, so the checkbox reflects only the global part of that decision.
+  el<HTMLInputElement>('ad-speed').checked = adSpeed;
+  el('ad-speed-row').hidden = false;
 
   // Picking is an explicit user action, but it still writes a hiding rule for this site, so
   // it follows the per-site kill switch rather than bypassing it.
@@ -126,8 +135,8 @@ async function render(): Promise<void> {
   el('stat-rule').textContent = String(stats?.rule ?? 0);
   el('stat-heuristic').textContent = String(stats?.heuristic ?? 0);
   el('stat-learned').textContent = `${promoted} / ${entries.length}`;
-  // Older records predate this counter, so a missing value reads as 0.
-  el('stat-skipped').textContent = String(stats?.skips ?? 0);
+  // Per-ad count written by the content script; older records lack it, so a missing value is 0.
+  el('stat-ads').textContent = String(stats?.adsHandled ?? 0);
   el('stats').hidden = false;
 
   const hint = el('stats-hint');
@@ -157,6 +166,12 @@ el<HTMLInputElement>('popup-allow').addEventListener('change', async (event) => 
   // The content script watches the same storage key and republishes the <html> attribute, so
   // the page that is already open applies the change without a reload.
   await setPopupAllowed(store, host, (event.target as HTMLInputElement).checked);
+});
+
+el<HTMLInputElement>('ad-speed').addEventListener('change', async (event) => {
+  // Global key, no host needed. The content script watches it and arms/disarms the runner, so
+  // the page that is already open applies the change without a reload.
+  await setAdSpeedEnabled(store, (event.target as HTMLInputElement).checked);
 });
 
 el('wall-toggle').addEventListener('click', async () => {
