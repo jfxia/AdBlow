@@ -35,10 +35,8 @@ import { allEntries, recordHit } from './learn.ts';
 import { applyListCosmetic } from './listCosmetic.ts';
 import { recordDomains } from './domainLearn.ts';
 import {
-  AD_SPEED_SWITCH_KEY,
   POPUP_ALLOW_PREFIX,
   disabledKey,
-  isAdSpeedEnabled,
   isPopupAllowed,
   isSiteDisabled,
   isWallFixEnabled,
@@ -502,11 +500,12 @@ function installCookieConsent(): void {
 // request keeps the player from starting at all. The runner restores and idles the moment the ad
 // state disappears (see content/adSkip.ts), so this is not a permanent poll.
 //
-// The whole feature is behind a global switch, **default off** (settings.ts, AD_SPEED_SWITCH_KEY).
-// While it is off no observer, click or property write happens at all.
+// The handler is always on for watch pages — no user switch. Because there is no opt-out, the
+// end detection is tight: 150 ms checks, a `video.src` observer, restore-before-decide, and a
+// 5-minute watchdog (see content/adSkip.ts).
 //
 // Why a content-script module and not a `##+js(...)` scriptlet:
-//   1. both the switch/kill switch and the stats live in chrome.storage, which only the ISOLATED
+//   1. the per-site kill switch and the stats live in chrome.storage, which only the ISOLATED
 //      world can read — a MAIN-world scriptlet would need a DOM bridge for each;
 //   2. the scriptlet path is fed by the generated table from third-party filter lists
 //      (`filters/` is not in the repository), while this is our own product rule: a fresh
@@ -517,10 +516,10 @@ function installCookieConsent(): void {
 /**
  * Wire the ad handler for this document (top frame, YouTube hosts only).
  *
- * The switch is read before this runs and re-read on every storage change, so turning it off
- * restores the player immediately and turning it on arms the runner without a page reload.
+ * Always armed: the only conditions are the host (set here) and the per-site kill switch, which
+ * is re-read on every storage change so turning the site off restores the player at once.
  */
-function installAdSkip(options: { switchOn: boolean; onHandled: () => void }): void {
+function installAdSkip(onHandled: () => void): void {
   try {
     if (window.top !== window) return; // the player lives in the top document
   } catch {
@@ -533,34 +532,26 @@ function installAdSkip(options: { switchOn: boolean; onHandled: () => void }): v
   if (!isAdSkipHost(host)) return;
 
   let siteDisabled = false;
-  let switchOn = options.switchOn;
   const handle = installAdSkipRunner({
     doc: document,
-    isEnabled: () => switchOn && !siteDisabled,
-    onHandled: options.onHandled,
+    isEnabled: () => !siteDisabled,
+    onHandled,
     log: (message) => console.debug(`[adblow] ${message}`),
   });
 
   // The kill switch was read in boot(); this keeps an already-open page honest when the user
-  // turns the site off (or toggles the global switch) in the popup, using storage as the channel.
+  // turns the site off in the popup, using storage as the channel.
   try {
     chrome.storage?.onChanged?.addListener((changes, area) => {
       if (area !== 'local' || !changes) return;
-      let changed = false;
-      if (AD_SPEED_SWITCH_KEY in changes) {
-        switchOn = changes[AD_SPEED_SWITCH_KEY]?.newValue === true;
-        changed = true;
-      }
       const key = disabledKey(host);
-      if (key in changes) {
-        siteDisabled = changes[key]?.newValue === true;
-        changed = true;
-      }
-      // Re-evaluate immediately: switching off must restore the player at once.
-      if (changed) handle.sync();
+      if (!(key in changes)) return;
+      siteDisabled = changes[key]?.newValue === true;
+      // Re-evaluate immediately: turning the site off must restore the player at once.
+      handle.sync();
     });
   } catch (error) {
-    console.debug('[adblow] 广告处理：监听开关失败', error);
+    console.debug('[adblow] 广告处理：监听站点开关失败', error);
   }
 }
 
@@ -754,17 +745,13 @@ async function boot(): Promise<void> {
     void writeStats(store, host, { rule, heuristic, adsHandled });
   };
 
-  // Watch pages only, and only while the global switch is on (default off): speed the ad up and
-  // mute it, restore the player when the ad ends. Installed after the kill switch above, so a
-  // site the user turned off never even attaches an observer. The counter is written immediately,
-  // so the popup shows the handled ad at once instead of waiting for the next upkeep round.
-  const adSpeedSwitchOn = await isAdSpeedEnabled(store);
-  installAdSkip({
-    switchOn: adSpeedSwitchOn,
-    onHandled: () => {
-      adsHandled += 1;
-      writeSiteStats();
-    },
+  // Watch pages only: speed the ad up and mute it, restore the player when the ad ends. Installed
+  // after the kill switch above, so a site the user turned off never even attaches an observer.
+  // The counter is written immediately, so the popup shows the handled ad at once instead of
+  // waiting for the next upkeep round.
+  installAdSkip(() => {
+    adsHandled += 1;
+    writeSiteStats();
   });
 
   /** Geometry snapshots, used to spot ads that expand purely through CSS. */

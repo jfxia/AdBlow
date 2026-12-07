@@ -43,12 +43,6 @@
   "popupStatAdsHandled": {
     "message": "処理した広告"
   },
-  "popupAdSpeedLabel": {
-    "message": "YouTube 広告を加速してミュート"
-  },
-  "popupAdSpeedAria": {
-    "message": "YouTube のインストリーム広告の加速とミュートを切り替える"
-  },
   "popupHintDisabled": {
     "message": "このサイトでは無効です。フィルタと学習を停止しました。"
   },

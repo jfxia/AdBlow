@@ -8,6 +8,9 @@
  * The click is kept as an auxiliary attempt (one line, harmless) in case trusted-click handling
  * ever changes.
  *
+ * There is no user switch: the handler is always on for watch pages, so the end detection is
+ * tightened instead (150 ms re-check, `video.src` observation, restore-before-decide).
+ *
  * Product boundaries are recorded next to the decisions, because all of them are easy to
  * "improve" into a broken page:
  *   - `video.currentTime` is never written and the player/ad containers are never hidden: YouTube
@@ -64,8 +67,15 @@ export const AD_SPEED_PLAYBACK_RATE = 16;
 /** Volume applied while an ad is on screen. */
 export const AD_SPEED_VOLUME = 0;
 
-/** Re-check cadence while the ad state is active. */
-export const AD_CHECK_INTERVAL_MS = 500;
+/**
+ * Re-check cadence while the ad state is active.
+ *
+ * 150 ms, not 500: the feature is always on (no user switch), so the blind window between "the
+ * ad ended without a DOM mutation" and "we restore" is what decides how much of the real video
+ * can be fast-forwarded. At 16× a 150 ms window is at most 2.4 s of content; the observers cover
+ * the normal paths synchronously.
+ */
+export const AD_CHECK_INTERVAL_MS = 150;
 
 /** First check once the ad state appears — no reason to idle for a full interval. */
 export const AD_FIRST_CHECK_MS = 0;

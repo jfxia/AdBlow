@@ -108,12 +108,12 @@ describe('adSkip：选择器与常量（数据即产品决策）', () => {
     assert.equal(AD_SKIP_PATH, '/watch');
   });
 
-  it('加速参数与上限固定：16 倍、音量 0、每条广告 2 次辅助点击、看门狗 5 分钟', () => {
+  it('加速参数与上限固定：16 倍、音量 0、每条广告 2 次辅助点击、150 ms 复核、看门狗 5 分钟', () => {
     assert.equal(AD_SPEED_PLAYBACK_RATE, 16);
     assert.equal(AD_SPEED_VOLUME, 0);
     assert.equal(AD_CLICKS_PER_AD, 2);
     assert.equal(AD_WATCHDOG_MS, 300_000);
-    assert.equal(AD_CHECK_INTERVAL_MS, 500);
+    assert.equal(AD_CHECK_INTERVAL_MS, 150);
   });
 });
 

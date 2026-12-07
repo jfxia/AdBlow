@@ -43,12 +43,6 @@
   "popupStatAdsHandled": {
     "message": "Anuncios tratados"
   },
-  "popupAdSpeedLabel": {
-    "message": "Acelerar y silenciar anuncios de YouTube"
-  },
-  "popupAdSpeedAria": {
-    "message": "Activar o desactivar la aceleración y el silencio de los anuncios de YouTube"
-  },
   "popupHintDisabled": {
     "message": "Sitio desactivado: el filtrado y el aprendizaje están detenidos."
   },

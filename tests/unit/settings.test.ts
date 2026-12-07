@@ -1,9 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  AD_SPEED_SWITCH_KEY,
   disabledKey,
-  isAdSpeedEnabled,
   isPopupAllowed,
   isSiteDisabled,
   isWallFixEnabled,
@@ -11,7 +9,6 @@ import {
   popupAllowKey,
   readStats,
   readWallDetected,
-  setAdSpeedEnabled,
   setPopupAllowed,
   setSiteDisabled,
   setWallFixEnabled,
@@ -140,30 +137,6 @@ describe('反过滤墙：检测记录（供弹窗提示）', () => {
     const store = memoryStore();
     await markWallDetected(store, 'a.cc');
     assert.equal(await readWallDetected(store, 'b.cc'), undefined);
-  });
-});
-
-describe('YouTube 广告加速开关（全局，默认关闭）', () => {
-  it('默认关闭，键名固定为 adspeed（不用按站点）', async () => {
-    const store = memoryStore();
-    assert.equal(await isAdSpeedEnabled(store), false);
-    assert.equal(AD_SPEED_SWITCH_KEY, 'adspeed');
-  });
-
-  it('打开后读回为开启；关闭时删键而不是写 false', async () => {
-    const store = memoryStore();
-    await setAdSpeedEnabled(store, true);
-    assert.equal(await isAdSpeedEnabled(store), true);
-    assert.equal(await store.get(AD_SPEED_SWITCH_KEY), true);
-
-    await setAdSpeedEnabled(store, false);
-    assert.equal(await isAdSpeedEnabled(store), false);
-    assert.equal(await store.get(AD_SPEED_SWITCH_KEY), undefined);
-  });
-
-  it('存储里不是 true 的值不算开启', async () => {
-    const store = memoryStore({ [AD_SPEED_SWITCH_KEY]: 'yes' });
-    assert.equal(await isAdSpeedEnabled(store), false);
   });
 });
 

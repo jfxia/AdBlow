@@ -80,28 +80,6 @@ export async function setWallFixEnabled(
 }
 
 /**
- * Global switch for the YouTube speed-skip runner — **default off**.
- *
- * One key for the whole browser, not per site: the feature changes player properties on YouTube
- * watch pages only, and a per-site switch would be noise. Default off because speeding a video up
- * and muting it is a visible behaviour change, so it is opted into explicitly.
- *
- * While the key is absent the runner is not even created: no observer, no clicks, no property
- * writes (see content/adSkip.ts's installer).
- */
-export const AD_SPEED_SWITCH_KEY = 'adspeed';
-
-export async function isAdSpeedEnabled(store: KvStore): Promise<boolean> {
-  return (await store.get<boolean>(AD_SPEED_SWITCH_KEY)) === true;
-}
-
-export async function setAdSpeedEnabled(store: KvStore, on: boolean): Promise<void> {
-  // Same shape as the per-site switches: delete the key instead of writing false.
-  if (on) await store.set(AD_SPEED_SWITCH_KEY, true);
-  else await store.remove(AD_SPEED_SWITCH_KEY);
-}
-
-/**
  * When a wall was last detected on this site (timestamp).
  *
  * Detection runs even while the fix is off — that is what lets the popup say "a wall was found
