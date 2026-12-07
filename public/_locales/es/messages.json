@@ -40,6 +40,9 @@
   "popupStatLearned": {
     "message": "Reglas aprendidas"
   },
+  "popupStatSkipped": {
+    "message": "Anuncios de vídeo omitidos"
+  },
   "popupHintDisabled": {
     "message": "Sitio desactivado: el filtrado y el aprendizaje están detenidos."
   },

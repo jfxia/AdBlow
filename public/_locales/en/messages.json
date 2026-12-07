@@ -40,6 +40,9 @@
   "popupStatLearned": {
     "message": "Learned rules"
   },
+  "popupStatSkipped": {
+    "message": "Video ads skipped"
+  },
   "popupHintDisabled": {
     "message": "Disabled here — filtering and learning are stopped."
   },

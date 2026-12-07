@@ -4,6 +4,7 @@ import { crossSiteResourceDomains, pageWideMediaDomains } from '../engine/domain
 import { NAMING_STRONG, NAMING_WEAK, namingSignal } from '../engine/lexicon.ts';
 import { generalizeSelector, isSelectorSafe } from '../engine/selector.ts';
 import { forbiddenSelectorReason, validateSitePack, type SitePack } from '../engine/rules.ts';
+import { isPlayerUiProtected } from '../engine/adSkip.ts';
 
 /**
  * Judging core of the content script.
@@ -256,12 +257,12 @@ export function isInsideNavigation(el: Element): boolean {
 }
 
 /**
- * **Absolutely unhideable**: explicitly declared content and navigation. Every source must pass
- * this gate. Text volume is deliberately not here: it is a proxy that strong naming may
- * overturn (see createJudge).
+ * **Absolutely unhideable**: explicitly declared content, navigation, and the player UI on a
+ * page where the auto-skip feature is in scope. Every source must pass this gate. Text volume
+ * is deliberately not here: it is a proxy that strong naming may overturn (see createJudge).
  */
 export function mustNotHide(el: Element): boolean {
-  return hasContentMarker(el) || isNavigationLike(el);
+  return hasContentMarker(el) || isNavigationLike(el) || isPlayerUiProtected(el);
 }
 
 /** Semantic markers (schema.org article markup) — absolutely protected, nothing overturns them. */
@@ -384,6 +385,10 @@ export function createJudge(
   return (el: Element): Hit | null => {
     // Semantic markers outrank every other piece of evidence (incident regression guard).
     if (hasContentMarker(el)) return null;
+    // The player's own UI on a watch page stays visible (see engine/adSkip.ts): hiding it takes
+    // away the skip control this feature is built around. Checked before every tier, because
+    // the strong naming of `.ytp-ad-*` / the player's `ad-showing` class hits tier ① first.
+    if (isPlayerUiProtected(el)) return null;
 
     const naming = namingSignal(el).strength;
     const { score, behavior, reasons } = scoreNode(el, {
@@ -1480,6 +1485,10 @@ export function judgeElement(el: Element, options: JudgeOptions): Verdict | null
   ) {
     return { kind: 'picked' };
   }
+
+  // Player UI on a watch page stays visible: the skip control lives inside, so an automatic rule
+  // must not hide it. A manual pick above still wins — it is one node the user chose explicitly.
+  if (isPlayerUiProtected(el)) return null;
 
   if (holdsRealContent(el)) return null;
 

@@ -126,6 +126,8 @@ async function render(): Promise<void> {
   el('stat-rule').textContent = String(stats?.rule ?? 0);
   el('stat-heuristic').textContent = String(stats?.heuristic ?? 0);
   el('stat-learned').textContent = `${promoted} / ${entries.length}`;
+  // Older records predate this counter, so a missing value reads as 0.
+  el('stat-skipped').textContent = String(stats?.skips ?? 0);
   el('stats').hidden = false;
 
   const hint = el('stats-hint');

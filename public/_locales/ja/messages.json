@@ -40,6 +40,9 @@
   "popupStatLearned": {
     "message": "学習済みルール"
   },
+  "popupStatSkipped": {
+    "message": "スキップした動画広告"
+  },
   "popupHintDisabled": {
     "message": "このサイトでは無効です。フィルタと学習を停止しました。"
   },

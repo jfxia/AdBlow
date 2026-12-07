@@ -101,6 +101,14 @@ export const statsKey = (host: string): string => `stats:${host}`;
 export type SiteStats = {
   rule: number;
   heuristic: number;
+  /**
+   * Clicks on the page's own in-player skip button (watch pages only).
+   *
+   * Stored alongside rule/heuristic because it is just as visible a result: the popup shows it
+   * as a row, and users need to see that the feature acted rather than assume nothing happened.
+   * Older records do not carry it, so readers fall back to 0.
+   */
+  skips: number;
   at: number;
 };
 

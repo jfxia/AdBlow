@@ -40,6 +40,9 @@
   "popupStatLearned": {
     "message": "已学习规则"
   },
+  "popupStatSkipped": {
+    "message": "跳过视频广告"
+  },
   "popupHintDisabled": {
     "message": "本站已关闭，过滤与学习都已停止。"
   },
