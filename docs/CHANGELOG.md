@@ -5,6 +5,24 @@
 
 ---
 
+## v1.0.18
+
+### 中文（简体）
+
+- 新增 YouTube 贴片广告跳过：广告出现且页面提供可用的「跳过广告」按钮时，直接把播放位置推到广告结尾；没有跳过按钮的广告则以 16 倍速播放并静音，结束后恢复原速度与静音状态。
+- 跳转可撤销：若广告结束时播放位置仍停在结尾（说明推过头、把正片也推到了结尾），自动退回跳转前的位置。
+- 新增 YouTube 界面广告规则包：首页横幅、搜索结果广告位、播放页侧栏推广、会员推荐条等 10 类元素。
+- 反广告拦截弹窗不会被自动移除；处理它必须经用户确认。
+
+### English
+
+- Added skipping of YouTube pre-roll ads: when an ad appears and the page offers a working skip button, the playhead is moved to the end of the ad; without a skip button the ad plays at 16x and muted, with the previous rate and mute state restored afterwards.
+- The seek is reversible: if the playhead is still at the end when the ad state clears (meaning the seek overshot into the content), it returns to where it was before the seek.
+- Added a YouTube interface-ad rule pack: masthead banner, search-result slots, related-sidebar promotions, premium nags and six more.
+- The anti-adblock dialog is not removed automatically; acting on it requires the user's confirmation.
+
+---
+
 ## v1.0.12
 
 ### 中文（简体）
