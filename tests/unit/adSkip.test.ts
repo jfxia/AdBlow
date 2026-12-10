@@ -4,27 +4,29 @@ import {
   AD_CHECK_INTERVAL_MS,
   AD_CLICKS_PER_AD,
   AD_COUNTDOWN_SELECTORS,
+  AD_RESUME_MAX_CURRENT_TIME,
   AD_SKIP_HOSTS,
   AD_SKIP_PATH,
   AD_SKIP_SELECTORS,
   AD_SPEED_PLAYBACK_RATE,
-  AD_SPEED_VOLUME,
   AD_WATCHDOG_MS,
   isAdSkipHost,
   isAdSkipPath,
   isClickableSkipCandidate,
   isVisibleSkipControl,
   isClickBudgetSpent,
+  shouldResumeAfterSeek,
   shouldRunAdSkip,
   type SkipCandidateShape,
 } from '../../src/engine/adSkip.ts';
 
-// Pure decision layer of the watch-page ad handling: scope gate, ad-UI visibility and the
-// auxiliary click budget. The DOM lookup, media override and timer are covered in
-// tests/integration/adSkip.test.ts.
+// Pure decision layer of the watch-page ad handling: scope gate, ad-UI visibility, the auxiliary
+// click budget and the "resume after seek" condition. The DOM lookup, seek/speed override and the
+// timer are covered in tests/integration/adSkip.test.ts.
 //
-// Why speed/mute and not clicks: YouTube ignores synthetic (isTrusted === false) clicks, so the
-// working mechanism is playbackRate/volume; the click is a bounded auxiliary attempt.
+// Why the seek and not a click: YouTube ignores synthetic (isTrusted === false) clicks, so a
+// skippable ad is ended by seeking to `duration` (which is the ad's length while the skip button
+// is visible); a non-skippable ad gets 16× + muted instead.
 
 const shape = (over: Partial<SkipCandidateShape> = {}): SkipCandidateShape => ({
   disabled: false,
@@ -108,12 +110,19 @@ describe('adSkip：选择器与常量（数据即产品决策）', () => {
     assert.equal(AD_SKIP_PATH, '/watch');
   });
 
-  it('加速参数与上限固定：16 倍、音量 0、每条广告 2 次辅助点击、150 ms 复核、看门狗 5 分钟', () => {
+  it('参数与上限固定：16 倍（不可跳过时）、每条广告 2 次辅助点击、150 ms 复核、看门狗 5 分钟', () => {
     assert.equal(AD_SPEED_PLAYBACK_RATE, 16);
-    assert.equal(AD_SPEED_VOLUME, 0);
     assert.equal(AD_CLICKS_PER_AD, 2);
     assert.equal(AD_WATCHDOG_MS, 300_000);
     assert.equal(AD_CHECK_INTERVAL_MS, 150);
+  });
+
+  it('seek 后恢复播放的条件：暂停且在开头 1 秒内', () => {
+    assert.equal(AD_RESUME_MAX_CURRENT_TIME, 1);
+    assert.equal(shouldResumeAfterSeek({ paused: true, currentTime: 0 }), true);
+    assert.equal(shouldResumeAfterSeek({ paused: true, currentTime: 0.99 }), true);
+    assert.equal(shouldResumeAfterSeek({ paused: true, currentTime: 1 }), false);
+    assert.equal(shouldResumeAfterSeek({ paused: false, currentTime: 0 }), false);
   });
 });
 

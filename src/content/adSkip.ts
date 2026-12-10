@@ -6,11 +6,11 @@ import {
   AD_SHOWING_SELECTOR,
   AD_SKIP_SELECTORS,
   AD_SPEED_PLAYBACK_RATE,
-  AD_SPEED_VOLUME,
   AD_WATCHDOG_MS,
   isClickBudgetSpent,
   isClickableSkipCandidate,
   isVisibleSkipControl,
+  shouldResumeAfterSeek,
   shouldRunAdSkip,
   type SkipCandidateShape,
   type SkipRect,
@@ -18,31 +18,27 @@ import {
 } from '../engine/adSkip.ts';
 
 /**
- * YouTube `/watch` ad handling: speed the ad up and mute it, restore the player when it ends.
+ * YouTube `/watch` ad handling: seek past a skippable ad, or speed it up when it is not skippable.
  *
- * Why not click-only: YouTube ignores synthetic (`isTrusted === false`) clicks, so 20 clicks on
- * the skip button did nothing (user-verified). `playbackRate` / `volume` are plain properties and
- * take effect on assignment, so they are the working mechanism; the click stays as a bounded
- * auxiliary attempt (two per ad) in case that ever changes.
+ * Why the seek is the main path: for an ad with a visible skip button YouTube treats the ad as the
+ * current media, so `video.duration` is the ad's duration and `currentTime = duration` ends the ad
+ * and the real video then plays from the start. A synthetic click is useless here (YouTube ignores
+ * `isTrusted === false`), which is why the click is only a bounded auxiliary attempt.
  *
- * There is **no user switch**: the handler is always on for watch pages. Because there is no way
- * to opt out, the end detection is the tight part:
- *   - checks run every 150 ms while the ad state is active (no timer when it is not);
- *   - the document observer catches the ad UI / class changes, and a dedicated observer watches
- *     the video's `src` attribute — the "ad ended, only the stream changed" case;
- *   - every check restores first, then decides whether to (re-)apply;
- *   - after a media boundary (player element replaced / `src` changed) while the ad UI is still
- *     up, the runner does **not** re-apply until the ad state clears once, so a stale ad UI can
- *     never keep the real video at 16×;
- *   - a 5-minute watchdog restores and stops for the rest of the page load.
+ * The seek is gated on **two** signals: `#movie_player.ad-showing` **and** a *visible* skip button.
+ * The visible button is what proves YouTube itself considers this a skippable ad, and only then is
+ * `duration` the ad's length. Without it, `duration` can be the whole stream, so seeking would
+ * jump the real video to its end — those ads get the 16× + muted treatment instead.
  *
- * Hard boundaries (product decisions, not limitations in the code):
- *   - `video.currentTime` is never written, `mute()` is never called, nothing is hidden and no
- *     request is intercepted: YouTube serves most in-stream ads server-side (SSAI) in the same
- *     stream as the video, so a seek skips the real content too, hiding the player takes the
- *     video with it, and blocking the player request keeps the player from starting.
- *   - The override only runs while **two independent signals** agree (ad flag AND visible ad UI),
- *     and the original playbackRate/volume are restored exactly.
+ * Other decisions:
+ *   - Muting uses `video.muted` (the user script's approach), not `volume = 0`: some players
+ *     re-assert volume, while `muted` survives that; the original value is restored exactly.
+ *   - `video.currentTime` is only written for the seek-to-end above; the timeline is never used to
+ *     jump into content, the player/ad containers are never hidden, and no request is intercepted.
+ *   - One seek per ad; if the seek cannot be applied the runner falls back to 16× for that ad.
+ *   - The end detection stays tight: 150 ms checks, a `video.src` observer, restore-before-decide,
+ *     and a 5-minute watchdog. After a media boundary the runner waits for the ad state to clear
+ *     instead of re-applying to a possibly stale player.
  *   - Everything is injected (clock, timer, style/box readers, click, observers) so the runner is
  *     testable under jsdom without real waiting.
  */
@@ -50,7 +46,11 @@ import {
 /** The media properties the runner changes. Kept structural so tests can pass a plain object. */
 export type AdSkipMedia = {
   playbackRate: number;
-  volume: number;
+  muted: boolean;
+  currentTime: number;
+  duration: number;
+  paused: boolean;
+  play?: () => unknown;
 };
 
 /** Read the `src` attribute; `null` when the media has none (MSE/blob players). */
@@ -408,11 +408,15 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
   let handledThisAd = false;
   /** Set after a media boundary; cleared once the ad state is seen inactive. */
   let rearmRequired = false;
+  /** One seek attempt per ad: true after the first try, whether it worked or not. */
+  let seekAttempted = false;
+  /** The first seek worked; later checks must not seek again (no seek loop). */
+  let seekSucceeded = false;
   /** The applied override, with the values it replaced and the src it was applied to. */
   let restore: {
     media: AdSkipMedia;
     playbackRate: number;
-    volume: number;
+    muted: boolean;
     src: string | null;
   } | null = null;
   let mediaDisconnect: (() => void) | null = null;
@@ -456,11 +460,11 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
   const restoreMedia = (): void => {
     disconnectMediaObserver();
     if (restore === null) return;
-    const { media, playbackRate, volume } = restore;
+    const { media, playbackRate, muted } = restore;
     restore = null;
     try {
       media.playbackRate = playbackRate;
-      media.volume = volume;
+      media.muted = muted;
     } catch (error) {
       log(`ad-skip: could not restore the player (${String(error)})`);
     }
@@ -472,6 +476,8 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
     sessionStartedAt = null;
     clicksThisAd = 0;
     handledThisAd = false;
+    seekAttempted = false;
+    seekSucceeded = false;
     cancelPending();
   };
 
@@ -503,7 +509,7 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
    * Why the current override must be torn down, or null when it may stay.
    *
    * Checked **before** anything else on every entry point: the player must never keep a speed or
-   * volume that belongs to an ad which is no longer there.
+   * mute that belongs to an ad which is no longer there.
    */
   const overrideInvalidReason = (): 'scope' | 'ad-end' | 'media' | 'src' | null => {
     if (!inScope()) return 'scope';
@@ -516,40 +522,83 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
   };
 
   /**
-   * Apply speed + mute, remembering the originals once per ad.
-   *
-   * Re-applied on every check on purpose: the player handles its own rate/volume and can write
-   * them back at any time; re-asserting is what keeps the override effective.
+   * Begin the override for this ad: remember the original playbackRate/muted and watch the
+   * video's `src`. Called at most once per ad (`restore === null` is the guard).
    */
-  const applyMedia = (): boolean => {
-    const media = findPlayerMedia(doc);
-    if (!media) return false;
-    if (restore !== null && restore.media !== media) return false;
-    if (restore === null) {
-      restore = {
-        media,
-        playbackRate: readMediaNumber(media, 'playbackRate', 1),
-        volume: readMediaNumber(media, 'volume', 1),
-        src: mediaSrcOf(media),
-      };
-      try {
-        mediaDisconnect = observeMedia(media, () => notifyMediaMutation());
-      } catch (error) {
-        log(`ad-skip: could not watch the video src (${String(error)})`);
-        mediaDisconnect = null;
-      }
-      log(
-        `ad-skip: overriding the ad (${AD_SPEED_PLAYBACK_RATE}x, volume ${AD_SPEED_VOLUME}; ` +
-          `original ${restore.playbackRate}x / ${restore.volume})`,
-      );
-    }
+  const beginOverride = (media: AdSkipMedia): void => {
+    if (restore !== null) return;
+    restore = {
+      media,
+      playbackRate: readMediaNumber(media, 'playbackRate', 1),
+      muted: media.muted === true,
+      src: mediaSrcOf(media),
+    };
     try {
-      media.playbackRate = AD_SPEED_PLAYBACK_RATE;
-      media.volume = AD_SPEED_VOLUME;
+      mediaDisconnect = observeMedia(media, () => notifyMediaMutation());
+    } catch (error) {
+      log(`ad-skip: could not watch the video src (${String(error)})`);
+      mediaDisconnect = null;
+    }
+    log(
+      `ad-skip: ad detected (original ${restore.playbackRate}x, muted=${String(restore.muted)})`,
+    );
+  };
+
+  /** Mute the ad; re-asserted on every check because the player re-sets it. */
+  const muteAd = (media: AdSkipMedia): boolean => {
+    try {
+      media.muted = true;
       return true;
     } catch (error) {
-      log(`ad-skip: could not change the player (${String(error)})`);
+      log(`ad-skip: could not mute the player (${String(error)})`);
       return false;
+    }
+  };
+
+  /**
+   * Not-skippable fallback: play the ad at 16×.
+   *
+   * Never applied while a skippable ad is being sought: the seek might already have switched the
+   * player to the real video, and speeding that up is exactly what must not happen.
+   */
+  const speedUpAd = (media: AdSkipMedia): boolean => {
+    try {
+      media.playbackRate = AD_SPEED_PLAYBACK_RATE;
+      return true;
+    } catch (error) {
+      log(`ad-skip: could not change the player speed (${String(error)})`);
+      return false;
+    }
+  };
+
+  /** The ad's duration is a real, finite length — only then is seeking to it safe. */
+  const canSeekToAdEnd = (media: AdSkipMedia): boolean => {
+    const duration = Number(media.duration);
+    return Number.isFinite(duration) && duration > 0;
+  };
+
+  /** Jump to the ad's end; the real video then plays from the start. */
+  const seekToAdEnd = (media: AdSkipMedia): boolean => {
+    if (!canSeekToAdEnd(media)) return false;
+    try {
+      media.currentTime = media.duration;
+      return true;
+    } catch (error) {
+      log(`ad-skip: seek to the ad end failed (${String(error)})`);
+      return false;
+    }
+  };
+
+  /** A paused player at the very start after the seek must be resumed (playAfterAd). */
+  const resumeIfPausedAtStart = (media: AdSkipMedia): void => {
+    try {
+      const paused = media.paused === true;
+      const currentTime = Number(media.currentTime);
+      if (!shouldResumeAfterSeek({ paused, currentTime })) return;
+      void media.play?.();
+      log('ad-skip: resumed playback after the seek');
+    } catch (error) {
+      log(`ad-skip: could not resume playback (${String(error)})`);
     }
   };
 
@@ -578,10 +627,13 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
     if (invalid === null) return false;
     if (invalid === 'media' || invalid === 'src') {
       boundary();
-    } else {
-      endSession();
-      rearmRequired = false;
+      return true;
     }
+    const media = restore.media;
+    endSession();
+    rearmRequired = false;
+    // The ad ended: YouTube may leave the real video paused at its start (playAfterAd).
+    if (invalid === 'ad-end') resumeIfPausedAtStart(media);
     return true;
   };
 
@@ -611,11 +663,42 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
       return;
     }
 
-    const applied = applyMedia();
-
-    // Auxiliary attempt, bounded per ad: the page ignores it today (isTrusted === false).
+    // 2) Act: mute always; seek once when YouTube itself says the ad is skippable; otherwise
+    //    (not skippable, or the seek failed) fall back to 16×.
+    const media = findPlayerMedia(doc);
+    let applied = false;
     let clicked = false;
-    if (!isClickBudgetSpent(clicksThisAd, clicksPerAd)) {
+    if (media) {
+      beginOverride(media);
+      if (muteAd(media)) applied = true;
+
+      const visibleButton = findVisibleSkipButton(doc, dom);
+      const seekable = visibleButton !== null && canSeekToAdEnd(media);
+      if (seekable && !seekAttempted) {
+        seekAttempted = true;
+        seekSucceeded = seekToAdEnd(media);
+        if (seekSucceeded) {
+          log('ad-skip: seeked to the end of the skippable ad');
+        } else {
+          log('ad-skip: falling back to 16x for this ad');
+        }
+      }
+
+      // 16× only for an ad that is not skippable (or whose seek failed): after a successful seek
+      // the player may already be showing the real video, which must never be sped up.
+      if (!seekable || (seekAttempted && !seekSucceeded)) {
+        if (speedUpAd(media)) applied = true;
+      }
+
+      // After a seek the player can be left paused at the start of the real video (the user
+      // script's `playAfterAd`): resume it, both in the seek tick and on the checks that follow.
+      if (seekSucceeded) resumeIfPausedAtStart(media);
+    }
+
+    // Auxiliary click, bounded per ad, only where the seek cannot be the mechanism (a player
+    // without a usable `duration`, or no media element at all). The page ignores it today
+    // (`isTrusted === false`), but it costs nothing and remains the only option there.
+    if (!seekSucceeded && !isClickBudgetSpent(clicksThisAd, clicksPerAd)) {
       const button = findSkipButton(doc, dom);
       if (button) {
         try {

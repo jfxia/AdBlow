@@ -489,16 +489,18 @@ function installCookieConsent(): void {
 
 // ── In-player ad handling (YouTube watch pages) ─────────────────────────────
 //
-// Speeds the ad up and mutes it, then restores the player when the ad ends; a click on the page's
-// own skip button is kept as an auxiliary attempt only. Clicking is **not** the mechanism: YouTube
-// ignores synthetic (`isTrusted === false`) clicks — measured by the user, 20 clicks did nothing —
-// while `playbackRate` / `volume` are ordinary properties that take effect on assignment.
+// A **skippable** ad (`#movie_player.ad-showing` + a visible skip button) is ended by seeking to
+// `video.duration`: for such an ad the player's current media is the ad, so that is the ad's
+// length, and the real video then plays from the start. A **non-skippable** ad gets 16× + muted,
+// and is never seeked — there `duration` can be the whole stream, so a seek would jump the real
+// video to its end. Synthetic clicks are useless (YouTube ignores `isTrusted === false`; the user
+// measured 20 clicks doing nothing) and stay only as a bounded auxiliary attempt.
 //
-// `video.currentTime` is never written, `mute()` is never called, and neither the player nor the
-// ad containers are hidden: YouTube serves most in-stream ads server-side (SSAI), in the same
-// stream as the video, so seeking past an ad skips the real content too, and blocking the player
-// request keeps the player from starting at all. The runner restores and idles the moment the ad
-// state disappears (see content/adSkip.ts), so this is not a permanent poll.
+// `video.currentTime` is written only for that skippable-ad seek; the timeline is never used to
+// jump into content. Nothing is hidden and no request is intercepted: hiding the player takes the
+// video away and the skip button lives inside it, and blocking the player request keeps the player
+// from starting at all. The runner restores and idles the moment the ad state disappears (see
+// content/adSkip.ts), so this is not a permanent poll.
 //
 // The handler is always on for watch pages — no user switch. Because there is no opt-out, the
 // end detection is tight: 150 ms checks, a `video.src` observer, restore-before-decide, and a
@@ -745,10 +747,10 @@ async function boot(): Promise<void> {
     void writeStats(store, host, { rule, heuristic, adsHandled });
   };
 
-  // Watch pages only: speed the ad up and mute it, restore the player when the ad ends. Installed
-  // after the kill switch above, so a site the user turned off never even attaches an observer.
-  // The counter is written immediately, so the popup shows the handled ad at once instead of
-  // waiting for the next upkeep round.
+  // Watch pages only: seek past a skippable ad, or speed up + mute a non-skippable one, and
+  // restore the player when the ad ends. Installed after the kill switch above, so a site the
+  // user turned off never even attaches an observer. The counter is written immediately, so the
+  // popup shows the handled ad at once instead of waiting for the next upkeep round.
   installAdSkip(() => {
     adsHandled += 1;
     writeSiteStats();

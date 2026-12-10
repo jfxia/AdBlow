@@ -1,25 +1,29 @@
 /**
  * In-player ad handling on `/watch`: the pure decision layer.
  *
- * Why this is not "click the skip button": YouTube ignores clicks whose `isTrusted` is false, and
- * a script cannot produce a trusted click. Measured by the user: 20 synthetic clicks on
- * `.ytp-ad-skip-button-modern` changed nothing, so a click-only design cannot work. `playbackRate`
- * and `volume` are ordinary properties, though: assigning them takes effect with no event at all.
- * The click is kept as an auxiliary attempt (one line, harmless) in case trusted-click handling
- * ever changes.
+ * Two mechanisms, chosen by what YouTube itself says about the ad:
+ *   - **Skippable ad** (`#movie_player.ad-showing` **and a visible skip button**): seek to the
+ *     ad's end. For such an ad the player's current media *is* the ad, so `video.duration` is the
+ *     ad's duration and `currentTime = duration` ends it; the real video then plays from the
+ *     start. This is the working equivalent of the skip button, which cannot be clicked from a
+ *     script: YouTube ignores clicks whose `isTrusted` is false (user-verified with 20 clicks).
+ *   - **Not skippable** (no visible skip button): 16× playback + `video.muted`. Seeking is
+ *     forbidden there because `duration` can be the whole stream, and a seek would jump the real
+ *     video to its end.
+ * The synthetic click is kept only as a bounded auxiliary attempt where the seek cannot be used.
  *
  * There is no user switch: the handler is always on for watch pages, so the end detection is
  * tightened instead (150 ms re-check, `video.src` observation, restore-before-decide).
  *
  * Product boundaries are recorded next to the decisions, because all of them are easy to
  * "improve" into a broken page:
- *   - `video.currentTime` is never written and the player/ad containers are never hidden: YouTube
- *     serves most in-stream ads server-side (SSAI), in the same stream as the content, so seeking
- *     skips the real video too, and hiding the player takes the video away with it.
+ *   - `video.currentTime` is written **only** for the skippable-ad seek above; the timeline is
+ *     never used to jump into content. The player/ad containers are never hidden: hiding the
+ *     player takes the video away with it, and the skip button lives inside.
  *   - No request (`youtubei/v1/player` included) is intercepted: the player then fails to start.
  *   - The media override only runs while **two independent signals** agree that an ad is on
  *     screen (see isAdActive in content/adSkip.ts), and the original values are restored exactly
- *     when the ad state ends, so the real video is never sped past or muted.
+ *     when the ad state ends, so the real video is never left sped up or muted.
  */
 
 /** Hosts whose watch page carries the player's own ad UI. */
@@ -61,11 +65,8 @@ export const AD_COUNTDOWN_SELECTORS: readonly string[] = [
 /** The player reports "an ad is on screen" through this class. */
 export const AD_SHOWING_SELECTOR = '#movie_player.ad-showing';
 
-/** Playback rate applied while an ad is on screen. */
+/** Playback rate applied to a **not skippable** ad. */
 export const AD_SPEED_PLAYBACK_RATE = 16;
-
-/** Volume applied while an ad is on screen. */
-export const AD_SPEED_VOLUME = 0;
 
 /**
  * Re-check cadence while the ad state is active.
@@ -83,9 +84,9 @@ export const AD_FIRST_CHECK_MS = 0;
 /**
  * Auxiliary synthetic clicks per ad.
  *
- * Not a success path (see the module doc): it exists so a change in how the page treats
- * synthetic clicks can be adopted, and it is bounded so a page that ignores the click is not
- * spammed. A whole-page click budget is deliberately gone: clicks are not the mechanism.
+ * Only used where the seek cannot be: no visible skip button (nothing clickable), or a player
+ * whose `duration` is not finite. Clicks are not the mechanism — YouTube ignores them — but they
+ * cost nothing and would start working if trusted-click handling ever changed.
  */
 export const AD_CLICKS_PER_AD = 2;
 
@@ -97,6 +98,20 @@ export const AD_CLICKS_PER_AD = 2;
  * original values and stops for the rest of the page load.
  */
 export const AD_WATCHDOG_MS = 5 * 60_000;
+
+/**
+ * After seeking to the ad's end, resume playback when the player is left paused at the very
+ * start (the user script's `playAfterAd`: `paused && currentTime < 1`).
+ */
+export const AD_RESUME_MAX_CURRENT_TIME = 1;
+
+/** Should the runner call `play()` after seeking to the ad's end? */
+export function shouldResumeAfterSeek(media: {
+  paused: boolean;
+  currentTime: number;
+}): boolean {
+  return media.paused === true && media.currentTime < AD_RESUME_MAX_CURRENT_TIME;
+}
 
 /** Whether a host belongs to YouTube (exact list: `music.`, `nocookie` and others excluded). */
 export function isAdSkipHost(host: string): boolean {
