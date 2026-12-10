@@ -113,6 +113,31 @@ export function shouldResumeAfterSeek(media: {
   return media.paused === true && media.currentTime < AD_RESUME_MAX_CURRENT_TIME;
 }
 
+/**
+ * A seek that ended the *content* instead of the ad leaves the media parked at its very end.
+ *
+ * Guard for the one dangerous case of the seek mechanism: the ad UI is still up while the media
+ * has already switched to the real video, so `duration` was the content's length. After the ad
+ * state ends, a position at ≥95 % of the duration *and* within 2 s of it means we very likely
+ * pushed the real video to its end (a normally skipped ad leaves the content near 0). The caller
+ * then restores the position it recorded before seeking.
+ */
+export const AD_ROLLBACK_MIN_RATIO = 0.95;
+export const AD_ROLLBACK_MAX_REMAINING_SECONDS = 2;
+
+/** Does this position look like "the media was pushed to its end"? */
+export function looksLikeSeekOvershot(media: {
+  currentTime: number;
+  duration: number;
+}): boolean {
+  const duration = Number(media.duration);
+  const currentTime = Number(media.currentTime);
+  if (!Number.isFinite(duration) || duration <= 0) return false;
+  if (!Number.isFinite(currentTime)) return false;
+  if (currentTime < duration * AD_ROLLBACK_MIN_RATIO) return false;
+  return duration - currentTime <= AD_ROLLBACK_MAX_REMAINING_SECONDS;
+}
+
 /** Whether a host belongs to YouTube (exact list: `music.`, `nocookie` and others excluded). */
 export function isAdSkipHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();

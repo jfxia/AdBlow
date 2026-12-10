@@ -291,6 +291,111 @@ describe('adSkip DOM：可跳过广告 → seek 到广告结尾', () => {
   });
 });
 
+describe('adSkip DOM：疑似越过正片的 seek 可撤销', () => {
+  it('seek 后广告结束、currentTime 仍在结尾 → 恢复到 seek 前的位置，且只恢复一次', () => {
+    const d = playerDoc();
+    const media = setMedia(d.video, { duration: 15, currentTime: 0.8 });
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    assert.equal(d.video.currentTime, 15, '前提：已经 seek 到结尾');
+    assert.equal(media.currentTimeWrites(), 1);
+
+    d.endAd();
+    h.controller.notifyMutation();
+
+    assert.equal(d.video.currentTime, 0.8, '没有回退到 seek 前的位置');
+    assert.equal(media.currentTimeWrites(), 2);
+    assert.equal(h.controller.stats().rollbacks, 1);
+
+    // At most once: later notifications/checks must not move the playhead again.
+    h.controller.notifyMutation();
+    h.clock.advance(1500);
+    assert.equal(media.currentTimeWrites(), 2, '回退执行了不止一次');
+    assert.equal(d.video.currentTime, 0.8);
+  });
+
+  it('seek 后正片从头开始（正常跳过）→ 不恢复', () => {
+    const d = playerDoc();
+    const media = setMedia(d.video, { duration: 15, currentTime: 0.8 });
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    assert.equal(media.currentTimeWrites(), 1);
+
+    // The real video starts at the beginning, exactly like a normally skipped ad.
+    media.setCurrentTime(0);
+    d.endAd();
+    h.controller.notifyMutation();
+
+    assert.equal(d.video.currentTime, 0, '正常路径被保险误触发');
+    assert.equal(media.currentTimeWrites(), 1, '正常路径不该再写 currentTime');
+    assert.equal(h.controller.stats().rollbacks, 0);
+  });
+
+  it('没有 seek 的广告结束 → 完全不动', () => {
+    const d = playerDoc();
+    const media = setMedia(d.video, { duration: 600, currentTime: 30 });
+    fullAd(d, 'countdown');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    assert.equal(media.currentTimeWrites(), 0);
+
+    d.endAd();
+    h.controller.notifyMutation();
+
+    assert.equal(media.currentTimeWrites(), 0);
+    assert.equal(d.video.currentTime, 30);
+    assert.equal(h.controller.stats().rollbacks, 0);
+  });
+
+  it('回退不改变 playbackRate / muted（它们由既有还原路径负责）', () => {
+    const d = playerDoc();
+    const media = setMedia(d.video, { duration: 15, currentTime: 0.8 });
+    d.video.playbackRate = 0.5;
+    d.video.muted = false;
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    assert.equal(d.video.muted, true);
+
+    d.endAd();
+    h.controller.notifyMutation();
+
+    assert.equal(h.controller.stats().rollbacks, 1);
+    assert.equal(d.video.currentTime, 0.8);
+    assert.equal(d.video.playbackRate, 0.5);
+    assert.equal(d.video.muted, false);
+  });
+
+  it('媒体边界（src 变化）结束时不回退：那不是“广告正常结束”', () => {
+    const d = playerDoc();
+    d.video.setAttribute('src', 'ad.mp4');
+    const media = setMedia(d.video, { duration: 15, currentTime: 0.8 });
+    fullAd(d, 'button');
+    const h = harness(d);
+
+    h.controller.start();
+    h.clock.advance(0);
+    assert.equal(d.video.currentTime, 15);
+
+    d.video.setAttribute('src', 'content.mp4');
+    h.controller.notifyMediaMutation();
+
+    assert.equal(d.video.currentTime, 15, '边界路径不应回退播放位置');
+    assert.equal(media.currentTimeWrites(), 1);
+    assert.equal(h.controller.stats().rollbacks, 0);
+  });
+});
+
 describe('adSkip DOM：不可跳过广告 → 16× + 静音，绝不 seek', () => {
   it('只有倒计时（没有跳过按钮）→ 不 seek，16× + 静音', () => {
     const d = playerDoc();

@@ -10,6 +10,7 @@ import {
   isClickBudgetSpent,
   isClickableSkipCandidate,
   isVisibleSkipControl,
+  looksLikeSeekOvershot,
   shouldResumeAfterSeek,
   shouldRunAdSkip,
   type SkipCandidateShape,
@@ -36,6 +37,11 @@ import {
  *   - `video.currentTime` is only written for the seek-to-end above; the timeline is never used to
  *     jump into content, the player/ad containers are never hidden, and no request is intercepted.
  *   - One seek per ad; if the seek cannot be applied the runner falls back to 16× for that ad.
+ *   - A seek that may have pushed the *content* to its end is undone when the ad ends: the
+ *     position before the seek is remembered, and if the media is still parked at ≥95 % of its
+ *     duration (within 2 s of the end) once the ad state clears, it is restored (see
+ *     looksLikeSeekOvershot in engine/adSkip.ts). This covers the "ad UI lingered while the
+ *     stream had already switched to the real video" case, where `duration` was not the ad's.
  *   - The end detection stays tight: 150 ms checks, a `video.src` observer, restore-before-decide,
  *     and a 5-minute watchdog. After a media boundary the runner waits for the ad state to clear
  *     instead of re-applying to a possibly stale player.
@@ -86,6 +92,8 @@ export type AdSkipStats = {
   handled: number;
   /** Auxiliary synthetic clicks made (≤ AD_CLICKS_PER_AD per ad). */
   clicks: number;
+  /** Seeks undone because they looked like they hit the real video's end (internal). */
+  rollbacks: number;
   /** The media override is currently applied. */
   active: boolean;
   /** A check is currently scheduled, i.e. the ad state is active. */
@@ -412,6 +420,12 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
   let seekAttempted = false;
   /** The first seek worked; later checks must not seek again (no seek loop). */
   let seekSucceeded = false;
+  /** Position recorded right before the seek, used to undo a seek that hit the content's end. */
+  let positionBeforeSeek: number | null = null;
+  /** The post-seek rollback already ran for this ad (at most once). */
+  let rolledBackThisAd = false;
+  /** Internal diagnostic counter: seeks undone because they looked like they hit the content. */
+  let rollbacks = 0;
   /** The applied override, with the values it replaced and the src it was applied to. */
   let restore: {
     media: AdSkipMedia;
@@ -478,6 +492,8 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
     handledThisAd = false;
     seekAttempted = false;
     seekSucceeded = false;
+    positionBeforeSeek = null;
+    rolledBackThisAd = false;
     cancelPending();
   };
 
@@ -603,6 +619,30 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
   };
 
   /**
+   * Undo a seek that looks like it hit the real video's end instead of the ad's.
+   *
+   * The dangerous case (see looksLikeSeekOvershot): the ad UI lingered while the stream had
+   * already switched, so `duration` was the content's length and the seek parked the content at
+   * its end. A normally skipped ad leaves the content near 0, so a position at ≥95 % of the
+   * duration (within 2 s of the end) when the ad state clears is treated as a misfire: the
+   * position recorded before the seek is restored, at most once per ad.
+   */
+  const rollbackSuspiciousSeek = (media: AdSkipMedia, position: number | null): void => {
+    if (rolledBackThisAd || position === null || !Number.isFinite(position)) return;
+    const currentTime = Number(media.currentTime);
+    const duration = Number(media.duration);
+    if (!looksLikeSeekOvershot({ currentTime, duration })) return;
+    rolledBackThisAd = true;
+    try {
+      media.currentTime = position;
+      rollbacks += 1;
+      log('ad-skip: seek 疑似越过正片，已回退');
+    } catch (error) {
+      log(`ad-skip: could not undo the seek (${String(error)})`);
+    }
+  };
+
+  /**
    * The ad UI is still up but the media changed: restore and wait for the ad state to clear.
    *
    * This is the "ad ended, only the stream changed" guard: re-applying while the stale ad UI is
@@ -630,10 +670,17 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
       return true;
     }
     const media = restore.media;
+    // Capture this ad's seek state before endSession() clears it.
+    const seeked = seekSucceeded;
+    const beforeSeek = positionBeforeSeek;
     endSession();
     rearmRequired = false;
-    // The ad ended: YouTube may leave the real video paused at its start (playAfterAd).
-    if (invalid === 'ad-end') resumeIfPausedAtStart(media);
+    if (invalid === 'ad-end') {
+      // Undo a seek that may have hit the content instead of the ad, then resume if the player
+      // was left paused at the start (playAfterAd).
+      if (seeked) rollbackSuspiciousSeek(media, beforeSeek);
+      resumeIfPausedAtStart(media);
+    }
     return true;
   };
 
@@ -676,6 +723,8 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
       const seekable = visibleButton !== null && canSeekToAdEnd(media);
       if (seekable && !seekAttempted) {
         seekAttempted = true;
+        const beforeSeek = Number(media.currentTime);
+        if (Number.isFinite(beforeSeek)) positionBeforeSeek = beforeSeek;
         seekSucceeded = seekToAdEnd(media);
         if (seekSucceeded) {
           log('ad-skip: seeked to the end of the skippable ad');
@@ -765,7 +814,15 @@ export function createAdSkipController(options: AdSkipControllerOptions): AdSkip
     tick,
     stop,
     stats(): AdSkipStats {
-      return { handled, clicks, active: restore !== null, watching, stopped, reason };
+      return {
+        handled,
+        clicks,
+        rollbacks,
+        active: restore !== null,
+        watching,
+        stopped,
+        reason,
+      };
     },
   };
 }

@@ -5,6 +5,8 @@ import {
   AD_CLICKS_PER_AD,
   AD_COUNTDOWN_SELECTORS,
   AD_RESUME_MAX_CURRENT_TIME,
+  AD_ROLLBACK_MAX_REMAINING_SECONDS,
+  AD_ROLLBACK_MIN_RATIO,
   AD_SKIP_HOSTS,
   AD_SKIP_PATH,
   AD_SKIP_SELECTORS,
@@ -15,6 +17,7 @@ import {
   isClickableSkipCandidate,
   isVisibleSkipControl,
   isClickBudgetSpent,
+  looksLikeSeekOvershot,
   shouldResumeAfterSeek,
   shouldRunAdSkip,
   type SkipCandidateShape,
@@ -123,6 +126,24 @@ describe('adSkip：选择器与常量（数据即产品决策）', () => {
     assert.equal(shouldResumeAfterSeek({ paused: true, currentTime: 0.99 }), true);
     assert.equal(shouldResumeAfterSeek({ paused: true, currentTime: 1 }), false);
     assert.equal(shouldResumeAfterSeek({ paused: false, currentTime: 0 }), false);
+  });
+
+  it('“seek 疑似越过正片”的判据：≥95% 且离结尾不超过 2 秒', () => {
+    assert.equal(AD_ROLLBACK_MIN_RATIO, 0.95);
+    assert.equal(AD_ROLLBACK_MAX_REMAINING_SECONDS, 2);
+
+    // Both clauses hold only together: 95 % of a long media is still far from its end.
+    assert.equal(looksLikeSeekOvershot({ currentTime: 98.5, duration: 100 }), true);
+    assert.equal(looksLikeSeekOvershot({ currentTime: 97.9, duration: 100 }), false);
+    assert.equal(looksLikeSeekOvershot({ currentTime: 19.1, duration: 20 }), true);
+    assert.equal(looksLikeSeekOvershot({ currentTime: 18.9, duration: 20 }), false);
+    // Normal skip: the content starts near 0.
+    assert.equal(looksLikeSeekOvershot({ currentTime: 0.5, duration: 600 }), false);
+    // Unusable durations never trigger the rollback.
+    assert.equal(looksLikeSeekOvershot({ currentTime: 10, duration: 0 }), false);
+    assert.equal(looksLikeSeekOvershot({ currentTime: 10, duration: Number.NaN }), false);
+    assert.equal(looksLikeSeekOvershot({ currentTime: 10, duration: Number.POSITIVE_INFINITY }), false);
+    assert.equal(looksLikeSeekOvershot({ currentTime: Number.NaN, duration: 20 }), false);
   });
 });
 
