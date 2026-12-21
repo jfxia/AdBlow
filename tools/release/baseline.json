@@ -1,23 +1,23 @@
 {
   "schema": 1,
-  "recordedAt": "2026-12-14T19:39:21.981Z",
-  "packageVersion": "1.0.19",
-  "digest": "b654452be53a21582e57913d68b7b8dad50dda1663edb088a2532ea95af9ee72",
+  "recordedAt": "2026-12-21T10:54:52.969Z",
+  "packageVersion": "1.0.20",
+  "digest": "2af0b525866ecc3857cacc205024e4a87ce2bbbe4aed20ad6c68694a06624412",
   "lists": {
-    "easylist": "83c73d68bc5a4b3e0120aa07c162d9d307f2bcc6208d4021dc0c6649419c87ce",
-    "easylist-china": "d3add6e4cf1dba95fa7711c5cc28b16846b63599d562e6307797afc392bde03c",
-    "easyprivacy": "c44ff4a572031a2878a166219c846a223e4f655e7b984d5efbd88108696a0c27",
-    "ublock-badware": "a23b1daeef241532450d36ea7a60101cdd7dacaa89185b9e744d51806e5d483d",
+    "easylist": "b3a52b7c9bf59a48e339127565ce355dfe1ba13dfc892f611bd71d53e890852d",
+    "easylist-china": "0ef4c9c5bb33f9cefa0e207ce4a23c892f28e468cdd3420f7fd20347de1c21c5",
+    "easyprivacy": "f2c77d77b6b87c234c57b7f17fa581c85a18bab7c504eba9de0059c7ae8f4965",
+    "ublock-badware": "9467ca4b3cc74dd6a3437fe01cd8248515340a25a205a81010c304cba31a5b92",
     "ublock-filters": "31779d2cf204a61174e12de9181c0fbb73f0a5b84f0e84bc59fd75749a7477cd",
-    "ublock-privacy": "dda3ca30b2fe7057464fef705092a9ab2c0b48831cc2c9dbc18e9e2ba496a79a"
+    "ublock-privacy": "e62f933ff47d038ae892c762bd1a243829bf03858b9c2e7873587e7591b83c21"
   },
   "counts": {
     "budget": 29500,
-    "compiled": 21260,
-    "exceptions": 2363,
-    "input": 128029,
-    "packedDomains": 106275,
-    "packedRules": 115,
+    "compiled": 21296,
+    "exceptions": 2364,
+    "input": 130498,
+    "packedDomains": 108709,
+    "packedRules": 116,
     "rulesetCount": 6
   }
 }
